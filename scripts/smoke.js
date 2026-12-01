@@ -81,7 +81,7 @@ async function main() {
 
       // --ignore-scripts keeps record's prepack from building the native
       // helper here; the record workflow builds and signs it for real.
-      const [packed] = JSON.parse(
+      const packResult = JSON.parse(
         run(
           npm,
           [
@@ -96,6 +96,9 @@ async function main() {
           { cwd: repoRoot },
         ),
       );
+      const packed = Array.isArray(packResult)
+        ? packResult[0]
+        : packResult[pkg.manifest.name];
       const packedFiles = new Set(packed.files.map((file) => file.path));
       for (const required of ["package.json", "README.md", "LICENSE"]) {
         if (!packedFiles.has(required)) {
