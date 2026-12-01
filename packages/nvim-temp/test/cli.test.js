@@ -42,14 +42,15 @@ test("the executable prints help and its package version", async () => {
   const pkg = JSON.parse(
     await readFile(new URL("../package.json", import.meta.url)),
   );
-  for (const args of [[], ["-h"], ["--help"], ["-v"], ["--version"]]) {
+  for (const args of [["-h"], ["--help"], ["-v"], ["--version"]]) {
     const result = spawnSync(process.execPath, [bin, ...args], {
       encoding: "utf8",
     });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
-    if (!args.length || ["-h", "--help"].includes(args[0])) {
+    if (["-h", "--help"].includes(args[0])) {
       assert.match(result.stdout, /Usage:/);
+      assert.match(result.stdout, /npx --yes @nocdn\/nvim-temp \[file/);
       assert.match(result.stdout, /--shell-pid "\$\$"/);
     } else {
       assert.equal(result.stdout, `${pkg.version}\n`);
@@ -65,7 +66,8 @@ test("invalid flags and PID values report usage without downloading", async () =
     ["--shell-pid=-1"],
     ["--shell-pid=foo"],
     ["--shell-pid=2147483648"],
-    ["file.txt"],
+    ["--shell-pid=1", "file.txt"],
+    ["--shell-pid=1", "--", "--headless"],
   ]) {
     const result = await invoke(args);
     assert.equal(result.exitCode, 2);
@@ -93,7 +95,10 @@ test("selects the four official Unix archives and rejects unsupported platforms"
   }
 });
 
-async function fixture(t) {
+async function fixture(
+  t,
+  editor = `printf '%s\\n' "$XDG_STATE_HOME" "$VIMRUNTIME" "$@"`,
+) {
   const root = await mkdtemp(path.join(tmpdir(), "nvim 'temp' $test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const temp = path.join(root, "tmp");
@@ -103,7 +108,7 @@ async function fixture(t) {
   await writeFile(
     path.join(fakeInstall, "nvim"),
     `#!/bin/sh
-printf '%s\\n' "$XDG_STATE_HOME" "$VIMRUNTIME" "$@"
+${editor}
 `,
     { mode: 0o700 },
   );
@@ -124,6 +129,46 @@ printf '%s\\n' "$XDG_STATE_HOME" "$VIMRUNTIME" "$@"
 
   return { root, temp, env, bytes, digest };
 }
+
+test("runs Neovim directly, forwards arguments and exit status, and removes the install", async (t) => {
+  const setup = await fixture(
+    t,
+    `
+if [ "$1" = --headless ] && [ "$2" = -i ]; then exit 0; fi
+[ -f "$0" ] || exit 100
+printf '%s\\n' "$#" "$@" > "$EDITOR_OUTPUT"
+exit "$EDITOR_EXIT"
+`,
+  );
+  const output = path.join(setup.root, "editor-output");
+
+  for (const { args, expected, code } of [
+    { args: [], expected: ["0"], code: 0 },
+    {
+      args: ["file with spaces.txt"],
+      expected: ["1", "file with spaces.txt"],
+      code: 0,
+    },
+    {
+      args: ["--", "--headless", "+cquit 23"],
+      expected: ["2", "--headless", "+cquit 23"],
+      code: 23,
+    },
+  ]) {
+    const result = await invoke(args, {
+      platform: "linux",
+      arch: "arm64",
+      env: { ...setup.env, EDITOR_OUTPUT: output, EDITOR_EXIT: String(code) },
+      fetch: releaseFetch(setup),
+    });
+    assert.equal(result.exitCode, code, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /Downloading Neovim v1.2.3/);
+    assert.equal(await readFile(output, "utf8"), `${expected.join("\n")}\n`);
+    await rm(output);
+    assert.deepEqual(await readdir(setup.temp), []);
+  }
+});
 
 function releaseFetch({ bytes, digest }, responses = {}) {
   return (url) => {

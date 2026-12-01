@@ -1,50 +1,68 @@
 # @nocdn/nvim-temp
 
-Use the latest stable Neovim in your current Bash or Zsh session on macOS or Linux.
+Run the latest stable Neovim temporarily on macOS or Linux.
 
 ## Install and run
 
-Run this directly in the Bash or Zsh session where you want to edit files. Over
-SSH, run it after connecting to the remote host.
+Open Neovim in your current terminal. Over SSH, run the command on the remote
+host.
+
+```sh
+npx @nocdn/nvim-temp
+npx @nocdn/nvim-temp ./file.txt
+```
+
+Or use Bun:
+
+```sh
+bunx @nocdn/nvim-temp ./file.txt
+```
+
+The CLI downloads and verifies the official release archive, then opens the
+editor in your current working directory. When you quit Neovim, the CLI
+removes the temporary install and you return to your shell. npm or Bun may
+cache the launcher separately.
+
+Neovim uses fresh configuration, data, cache, and state paths in the temporary
+directory. Changes you save to files you edit persist normally.
+
+## Usage
+
+Pass filenames directly. Put Neovim flags after `--`.
+
+```sh
+npx @nocdn/nvim-temp -- -R ./file.txt
+npx @nocdn/nvim-temp -- --version
+```
+
+| Option              | Purpose                                                |
+| ------------------- | ------------------------------------------------------ |
+| `--shell-pid <pid>` | Download Neovim and print Bash/Zsh activation commands |
+| `-h`, `--help`      | Show launcher usage                                    |
+| `-v`, `--version`   | Show the launcher version                              |
+
+## Make `nvim` available for the shell session
+
+If you want to run `nvim` repeatedly in the same Bash or Zsh session, activate
+it once to add the temporary executable to `PATH`.
 
 ```bash
 eval "$(npx --yes @nocdn/nvim-temp --shell-pid "$$" || printf 'false\n')"
 nvim ./file.txt
 ```
 
-Or use Bun:
-
-```bash
-eval "$(bunx @nocdn/nvim-temp --shell-pid "$$" || printf 'false\n')"
-```
-
-The CLI downloads and verifies the official release archive. The activation
-adds the temporary `nvim` to your current `PATH`, so you keep the same shell
-and working directory. If you have an alias or shell function named `nvim`,
-use `command nvim` to select the executable on `PATH`.
-
-Neovim uses fresh configuration, data, cache, and state paths in the temporary
-directory. Changes you save to files you edit persist normally.
+Use `command nvim` if you have an alias or shell function named `nvim`.
 
 Run `nvim_temp_deactivate` to remove the temporary install and its `PATH` entry
 while keeping the shell open. Activating again replaces the previous install
 after the new one succeeds. A detached process removes the temporary install
 shortly after the activating shell exits, including on an SSH disconnect that
-ends the shell. npm or Bun may cache the launcher separately.
-
-## Usage
-
-| Option              | Purpose                                                |
-| ------------------- | ------------------------------------------------------ |
-| `--shell-pid <pid>` | Download Neovim and print Bash/Zsh activation commands |
-| `-h`, `--help`      | Show usage and activation examples                     |
-| `-v`, `--version`   | Show the launcher version                              |
-
-`nvim --version` shows the installed editor version.
+ends the shell.
 
 ## Prerequisites
 
-- Node.js 22.13 or newer, Bash or Zsh, and `tar` on the machine running Neovim.
+- Node.js 22.13 or newer and `tar` on the machine running Neovim. Shell
+  activation requires Bash or Zsh.
 - Outbound HTTPS to GitHub's API and release downloads. `npx` and `bunx` also
   need access to the npm registry to fetch the launcher on first use.
 - macOS or Linux on ARM64 or x86-64 with a compatible official Neovim build.

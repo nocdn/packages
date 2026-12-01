@@ -1,7 +1,7 @@
 {
   "name": "@nocdn/nvim-temp",
   "version": "0.0.1",
-  "description": "Use the latest stable Neovim in your current shell on macOS or Linux.",
+  "description": "Run the latest stable Neovim temporarily on macOS or Linux.",
   "license": "MIT",
   "keywords": [
     "cli",

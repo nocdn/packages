@@ -144,6 +144,7 @@ export async function installNeovim(
       { cause: error },
     );
   }
+  return wrapper;
 }
 
 async function request(fetch, url, signal, timeout) {
