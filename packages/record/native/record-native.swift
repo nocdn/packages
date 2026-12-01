@@ -41,6 +41,7 @@ struct NativeOptions {
     var listWindows = false
     var listCameras = false
     var permissions = false
+    var json = false
 
     init(arguments: [String]) throws {
         var index = 0
@@ -55,6 +56,8 @@ struct NativeOptions {
                 listWindows = true
             case "--list-cameras":
                 listCameras = true
+            case "--json":
+                json = true
             case "--output":
                 index += 1
                 outputPath = try value(arguments, index, argument)
@@ -202,20 +205,6 @@ struct NativeOptions {
     }
 }
 
-enum RecorderError: Error, LocalizedError {
-    case message(String)
-    case permission(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .message(let message):
-            return message
-        case .permission(let message):
-            return message
-        }
-    }
-}
-
 final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCStreamOutput, AVCaptureFileOutputRecordingDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private var options: NativeOptions
     private let outputLock = NSLock()
@@ -228,9 +217,12 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     private var audioFileOutput: AVCaptureAudioFileOutput?
     private var movieFileOutput: AVCaptureMovieFileOutput?
     private var streamWriter: StreamWriter?
+    private var mp3Writer: MP3Writer?
+    private var mp3Error: Error?
     private var latestCameraBuffer: CVPixelBuffer?
     private var durationLimitTimer: DispatchSourceTimer?
     private var progressTimer: DispatchSourceTimer?
+    private var preparing = true
     private var stopRequested = false
     private var completed = false
     private var completionStatus: Int32 = 0
@@ -238,13 +230,18 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     private var selectedCameraName: String?
     private var selectedWindowTitle: String?
     private var selectedRegionDescription: String?
-    private var pendingMP3URL: URL?
     private var captureURL: URL?
     private var discardRequested = false
     private var recordingStartedAt: Date?
     private var systemAudioPeakDB = -60.0
     private var microphonePeakDB = -60.0
-    private let sampleQueue = DispatchQueue(label: "com.nocdn.record.samples")
+    private var lastFinalizePercent = -1
+    // Capture callbacks, MP3 encoding, and finalizing all run here. The highest
+    // QoS keeps them on performance cores so two live sources never fall behind.
+    private let sampleQueue = DispatchQueue(label: "com.nocdn.record.samples", qos: .userInteractive)
+
+    private var isStopping: Bool { stateLock.withLock { stopRequested } }
+    private var isDiscarding: Bool { stateLock.withLock { discardRequested } }
 
     init(options: NativeOptions) {
         self.options = options
@@ -265,9 +262,24 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
             return listCameras()
         }
 
+        let activity = beginUnthrottledActivity()
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        defer {
+            if let mp3Writer {
+                NotificationCenter.default.removeObserver(self)
+                sampleQueue.sync { mp3Writer.discard() }
+            }
+        }
         do {
             installInputHandler()
             try await prepareAndStart()
+            let pendingDiscard: Bool? = stateLock.withLock {
+                preparing = false
+                return stopRequested && !completed ? discardRequested : nil
+            }
+            if let pendingDiscard {
+                stopCapture(discarding: pendingDiscard)
+            }
             return await waitForCompletion()
         } catch {
             emitError(error.localizedDescription)
@@ -276,6 +288,19 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
             }
             return 1
         }
+    }
+
+    /// App Nap, timer coalescing, background CPU priority, and disk I/O
+    /// throttling can each slow capture and finalizing for a headless helper
+    /// like this one, so opt out of all of them until the recording is saved.
+    /// The activity also stops the Mac from idle-sleeping mid-recording.
+    private func beginUnthrottledActivity() -> NSObjectProtocol {
+        setpriority(PRIO_DARWIN_PROCESS, 0, 0)
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_IMPORTANT)
+        return ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical],
+            reason: "Recording and encoding audio"
+        )
     }
 
     private func prepareAndStart() async throws {
@@ -296,7 +321,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
                 }
             }
             options.region = "\(Int(rect.origin.x)),\(Int(rect.origin.y)),\(Int(rect.width)),\(Int(rect.height))"
-            if stopRequested {
+            if isStopping {
                 finishDiscard()
                 return
             }
@@ -304,7 +329,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
 
         if options.delaySeconds > 0 {
             try await runCountdown()
-            if stopRequested {
+            if isStopping {
                 emit(["event": "discarded", "path": options.outputPath])
                 complete(status: 0)
                 return
@@ -313,10 +338,8 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
 
         if options.onlyMic {
             try await startMicrophoneRecording()
-        } else if options.onlySystemAudio {
-            try await startSystemAudioRecording()
-        } else if options.onlyAudio {
-            try await startCombinedAudioRecording()
+        } else if options.onlySystemAudio || options.onlyAudio {
+            try await startStreamAudioRecording(includingMicrophone: options.onlyAudio)
         } else if options.onlyCamera {
             try await startCameraRecording()
         } else {
@@ -329,7 +352,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     private func runCountdown() async throws {
         var remaining = Int(options.delaySeconds.rounded(.up))
         while remaining > 0 {
-            if stopRequested {
+            if isStopping {
                 return
             }
             emit(["event": "countdown", "remaining": remaining])
@@ -342,7 +365,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         guard options.maxDurationSeconds > 0 else {
             return
         }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         timer.schedule(deadline: .now() + options.maxDurationSeconds)
         timer.setEventHandler { [weak self] in
             self?.requestStop()
@@ -374,11 +397,22 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         }
         session.addInput(input)
 
-        let fileOutput = AVCaptureAudioFileOutput()
-        guard session.canAddOutput(fileOutput) else {
-            throw RecorderError.message("Could not create an audio file output.")
+        let outputURL = URL(fileURLWithPath: options.outputPath)
+        if outputURL.pathExtension.lowercased() == "mp3" {
+            mp3Writer = MP3Writer(url: outputURL, mode: .microphone)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(microphoneDidFail(_:)),
+                name: AVCaptureSession.runtimeErrorNotification, object: session
+            )
+        } else {
+            let fileOutput = AVCaptureAudioFileOutput()
+            guard session.canAddOutput(fileOutput) else {
+                throw RecorderError.message("Could not create an audio file output.")
+            }
+            session.addOutput(fileOutput)
+            audioFileOutput = fileOutput
+            captureURL = outputURL
         }
-        session.addOutput(fileOutput)
 
         let levelOutput = AVCaptureAudioDataOutput()
         levelOutput.setSampleBufferDelegate(self, queue: sampleQueue)
@@ -388,30 +422,21 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         session.addOutput(levelOutput)
 
         captureSession = session
-        audioFileOutput = fileOutput
 
         session.startRunning()
         guard session.isRunning else {
             throw RecorderError.message("The microphone capture session failed to start.")
         }
 
-        let outputURL = URL(fileURLWithPath: options.outputPath)
-        let captureURL: URL
-        if outputURL.pathExtension.lowercased() == "mp3" {
-            captureURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("record-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
-                .appendingPathExtension("caf")
-            pendingMP3URL = outputURL
+        if let audioFileOutput {
+            audioFileOutput.startRecording(
+                to: outputURL,
+                outputFileType: audioFileType(for: outputURL),
+                recordingDelegate: self
+            )
         } else {
-            captureURL = outputURL
+            emitStarted()
         }
-        self.captureURL = captureURL
-
-        fileOutput.startRecording(
-            to: captureURL,
-            outputFileType: audioFileType(for: captureURL),
-            recordingDelegate: self
-        )
     }
 
     private func startCameraRecording() async throws {
@@ -458,57 +483,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         fileOutput.startRecording(to: outputURL, recordingDelegate: self)
     }
 
-    private func startSystemAudioRecording() async throws {
-        try ensureScreenPermission()
-
-        let shareableContent = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
-        let display = try resolveDisplay(in: shareableContent)
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let configuration = SCStreamConfiguration()
-        configuration.width = 2
-        configuration.height = 2
-        configuration.capturesAudio = true
-        configuration.captureMicrophone = false
-        configuration.sampleRate = 48_000
-        configuration.channelCount = 2
-
-        let outputURL = URL(fileURLWithPath: options.outputPath)
-        let captureURL: URL
-        if outputURL.pathExtension.lowercased() == "mp3" {
-            captureURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("record-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
-                .appendingPathExtension("m4a")
-            pendingMP3URL = outputURL
-        } else {
-            captureURL = outputURL
-        }
-        self.captureURL = captureURL
-
-        let writer = try StreamWriter(
-            url: captureURL,
-            fileType: .m4a,
-            width: 2,
-            height: 2,
-            fps: 30,
-            codec: .h264,
-            videoBitrate: nil,
-            audioBitrate: options.audioBitrate,
-            includeVideo: false,
-            includeAudio: true
-        )
-        streamWriter = writer
-
-        let contentStream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        try contentStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
-        stream = contentStream
-        try await contentStream.startCapture()
-        emitStarted()
-    }
-
-    private func startCombinedAudioRecording() async throws {
+    private func startStreamAudioRecording(includingMicrophone: Bool) async throws {
         try await ensureMicrophonePermission()
         try ensureScreenPermission()
 
@@ -525,26 +500,29 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         configuration.showsCursor = false
         configuration.queueDepth = 3
         configuration.capturesAudio = true
-        configuration.captureMicrophone = true
+        configuration.captureMicrophone = includingMicrophone
         configuration.sampleRate = 48_000
         configuration.channelCount = 2
 
-        let device = try resolveMicrophoneDevice()
-        configuration.microphoneCaptureDeviceID = device.uniqueID
-        selectedMicrophoneName = device.localizedName
+        if includingMicrophone {
+            let device = try resolveMicrophoneDevice()
+            configuration.microphoneCaptureDeviceID = device.uniqueID
+            selectedMicrophoneName = device.localizedName
+        }
 
         let outputURL = URL(fileURLWithPath: options.outputPath)
-        if options.separateAudioTracks {
+        let fileExtension = outputURL.pathExtension.lowercased()
+        let writesMP3 = includingMicrophone ? !options.separateAudioTracks : fileExtension == "mp3"
+        if writesMP3 {
+            mp3Writer = MP3Writer(url: outputURL, mode: includingMicrophone ? .mixed : .system)
+        } else {
             let fileType: AVFileType
-            switch outputURL.pathExtension.lowercased() {
-            case "m4a":
+            if !includingMicrophone || fileExtension == "m4a" {
                 fileType = .m4a
-            case "mp4":
-                fileType = .mp4
-            default:
-                fileType = .mov
+            } else {
+                fileType = fileExtension == "mp4" ? .mp4 : .mov
             }
-            let writer = try StreamWriter(
+            streamWriter = try StreamWriter(
                 url: outputURL,
                 fileType: fileType,
                 width: 2,
@@ -555,39 +533,19 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
                 audioBitrate: options.audioBitrate,
                 includeVideo: false,
                 includeAudio: true,
-                includeMicrophone: true
+                includeMicrophone: includingMicrophone
             )
-            streamWriter = writer
             captureURL = outputURL
-
-            let contentStream = SCStream(filter: filter, configuration: configuration, delegate: self)
-            try contentStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
-            try contentStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: sampleQueue)
-            stream = contentStream
-            try await contentStream.startCapture()
-            emitStarted()
-            return
         }
 
-        let temporaryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("record-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)")
-            .appendingPathExtension("mp4")
-        pendingMP3URL = outputURL
-        captureURL = temporaryURL
-
-        let recordingConfiguration = SCRecordingOutputConfiguration()
-        recordingConfiguration.outputURL = temporaryURL
-        recordingConfiguration.videoCodecType = .h264
-        recordingConfiguration.outputFileType = .mp4
-        let output = SCRecordingOutput(configuration: recordingConfiguration, delegate: self)
         let contentStream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try contentStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: sampleQueue)
-        try contentStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: sampleQueue)
-        try contentStream.addRecordingOutput(output)
-
-        recordingOutput = output
+        if includingMicrophone {
+            try contentStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: sampleQueue)
+        }
         stream = contentStream
         try await contentStream.startCapture()
+        emitStarted()
     }
 
     private func startScreenRecording() async throws {
@@ -850,9 +808,11 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
             )
         case .audio:
             updateAudioLevel(from: sampleBuffer, source: .system)
+            appendMP3(sampleBuffer, source: .system)
             streamWriter?.appendAudio(sampleBuffer: sampleBuffer)
         case .microphone:
             updateAudioLevel(from: sampleBuffer, source: .microphone)
+            appendMP3(sampleBuffer, source: .microphone)
             streamWriter?.appendMicrophone(sampleBuffer: sampleBuffer)
         default:
             break
@@ -866,6 +826,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     ) {
         if output is AVCaptureAudioDataOutput {
             updateAudioLevel(from: sampleBuffer, source: .microphone)
+            appendMP3(sampleBuffer, source: .microphone)
             return
         }
         guard let image = CMSampleBufferGetImageBuffer(sampleBuffer) else {
@@ -946,22 +907,39 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     private var completionContinuation: CheckedContinuation<Int32, Never>?
 
     private func requestStop(discard: Bool = false) {
-        stateLock.lock()
-        if stopRequested {
-            stateLock.unlock()
-            return
+        let shouldStop = stateLock.withLock {
+            guard !stopRequested, !completed else { return false }
+            stopRequested = true
+            discardRequested = discard
+            return !preparing
         }
-        if discard {
-            discardRequested = true
+        if shouldStop {
+            stopCapture(discarding: discard)
         }
-        stopRequested = true
-        let discarding = discardRequested
-        stateLock.unlock()
+    }
 
+    private func stopCapture(discarding: Bool) {
         emit(["event": discarding ? "discarding" : "finalizing"])
         progressTimer?.cancel()
         durationLimitTimer?.cancel()
         FileHandle.standardInput.readabilityHandler = nil
+
+        if let mp3Writer {
+            if !discarding {
+                sampleQueue.async { [weak self] in
+                    self?.emitFinalizeProgress(mp3Writer.encodedFraction)
+                }
+            }
+            if let stream {
+                stream.stopCapture { [weak self] error in
+                    self?.completeMP3(mp3Writer, discarding: discarding, captureError: error)
+                }
+            } else {
+                captureSession?.stopRunning()
+                completeMP3(mp3Writer, discarding: discarding, captureError: nil)
+            }
+            return
+        }
 
         if let audioFileOutput {
             if audioFileOutput.isRecording {
@@ -1008,7 +986,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
                 return
             }
             if let error {
-                if self.discardRequested {
+                if self.isDiscarding {
                     self.finishDiscard()
                     return
                 }
@@ -1054,7 +1032,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
 
     private func stopStreamThenFinishWriter(discarding: Bool) {
         let finishWriting = { [weak self] in
-            Task {
+            Task(priority: .high) {
                 await self?.completeWriter(discarding: discarding)
             }
             return
@@ -1065,7 +1043,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
             return
         }
         stream.stopCapture { [weak self] error in
-            if let error, self?.discardRequested != true {
+            if let error, !discarding {
                 self?.emitError(error.localizedDescription)
             }
             _ = finishWriting()
@@ -1079,15 +1057,6 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
             finishDiscard()
             return
         }
-        if options.onlySystemAudio, let pending = pendingMP3URL, let captureURL {
-            let status = record_encode_audio_file_to_mp3(captureURL.path, pending.path)
-            try? FileManager.default.removeItem(at: captureURL)
-            if status != 0 {
-                emitError("Could not encode the recording as MP3.")
-                complete(status: 1)
-                return
-            }
-        }
         if streamWriter?.failed == true {
             emitError(streamWriter?.errorMessage ?? "The recording writer failed.")
             complete(status: 1)
@@ -1095,6 +1064,61 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         }
         emit(["event": "saved", "path": options.outputPath])
         complete(status: 0)
+    }
+
+    private func appendMP3(_ sampleBuffer: CMSampleBuffer, source: MP3Writer.Source) {
+        guard let mp3Writer, mp3Error == nil else { return }
+        do {
+            try mp3Writer.append(sampleBuffer, source: source)
+        } catch {
+            stopAfterMP3Error(error)
+        }
+    }
+
+    @objc private func microphoneDidFail(_ notification: Notification) {
+        let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
+            ?? RecorderError.message("The microphone capture session failed.")
+        sampleQueue.async { [weak self] in self?.stopAfterMP3Error(error) }
+    }
+
+    private func stopAfterMP3Error(_ error: Error) {
+        guard mp3Error == nil else { return }
+        mp3Error = error
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.requestStop() }
+    }
+
+    private func completeMP3(_ writer: MP3Writer, discarding: Bool, captureError: Error?) {
+        sampleQueue.async { [weak self] in
+            guard let self else { return }
+            if discarding {
+                writer.discard()
+                self.emit(["event": "discarded", "path": self.options.outputPath])
+                self.complete(status: 0)
+                return
+            }
+            do {
+                if let error = self.mp3Error ?? captureError {
+                    throw error
+                }
+                try writer.finish { self.emitFinalizeProgress($0) }
+                self.emitFinalizeProgress(1)
+                self.emit(["event": "saved", "path": self.options.outputPath])
+                self.complete(status: 0)
+            } catch {
+                writer.discard()
+                self.emitError(error.localizedDescription)
+                self.complete(status: 1)
+            }
+        }
+    }
+
+    /// Reports how much of the captured audio is encoded and saved, as a whole
+    /// percent, each time it rises. Call on the sample queue.
+    private func emitFinalizeProgress(_ fraction: Double) {
+        let percent = Int((min(max(fraction, 0), 1) * 100).rounded(.down))
+        guard percent > lastFinalizePercent else { return }
+        lastFinalizePercent = percent
+        emit(["event": "finalize-progress", "percent": percent])
     }
 
     private func emitStarted() {
@@ -1118,7 +1142,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         recordingStartedAt = Date()
         startProgressTimer()
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.stopRequested else {
+            guard let self, !self.isStopping else {
                 return
             }
             RecordingStatusItem.shared.show { [weak self] in
@@ -1128,7 +1152,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     }
 
     private func startProgressTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
         timer.setEventHandler { [weak self] in
             guard let self else {
@@ -1140,7 +1164,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
             if let recordingOutput = self.recordingOutput {
                 duration = CMTimeGetSeconds(recordingOutput.recordedDuration)
                 bytes = Int64(recordingOutput.recordedFileSize)
-            } else if let startedAt = self.recordingStartedAt, self.streamWriter != nil {
+            } else if let startedAt = self.recordingStartedAt, self.streamWriter != nil || self.mp3Writer != nil {
                 duration = Date().timeIntervalSince(startedAt)
                 bytes = 0
             } else if let audioFileOutput = self.audioFileOutput {
@@ -1288,7 +1312,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
 
     private func listMicrophones() -> Int32 {
         let devices = discoverMicrophones()
-        if devices.isEmpty {
+        if devices.isEmpty && !options.json {
             print("No microphones were found.")
             return 1
         }
@@ -1302,6 +1326,24 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
                 return leftBuiltIn
             }
             return left.localizedName.localizedStandardCompare(right.localizedName) == .orderedAscending
+        }
+
+        if options.json {
+            let entries: [[String: Any]] = sortedDevices.map { device in
+                [
+                    "name": device.localizedName,
+                    "id": device.uniqueID,
+                    "builtIn": device.uniqueID == builtInID || isBuiltInMicrophone(device),
+                    "default": device.uniqueID == builtInID,
+                    "systemDefault": device.uniqueID == systemDefaultID,
+                ]
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: entries) else {
+                return 1
+            }
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([0x0A]))
+            return 0
         }
 
         for device in sortedDevices {
@@ -1549,7 +1591,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     }
 
     func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
-        if discardRequested {
+        if isDiscarding {
             finishDiscard()
             return
         }
@@ -1558,25 +1600,16 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     }
 
     func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        if discardRequested {
+        if isDiscarding {
             finishDiscard()
             return
-        }
-        if options.onlyAudio, let pending = pendingMP3URL, let captureURL {
-            let status = record_encode_audio_file_to_mp3(captureURL.path, pending.path)
-            try? FileManager.default.removeItem(at: captureURL)
-            if status != 0 {
-                emitError("Could not encode the recording as MP3.")
-                complete(status: 1)
-                return
-            }
         }
         emit(["event": "saved", "path": options.outputPath])
         complete(status: 0)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        if !stopRequested {
+        if !isStopping {
             emitError(error.localizedDescription)
             complete(status: 1)
         }
@@ -1597,31 +1630,15 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         error: Error?
     ) {
         captureSession?.stopRunning()
-        if discardRequested {
+        if isDiscarding {
             finishDiscard(extra: outputFileURL)
             return
         }
 
         if let error, !recordingFinishedSuccessfully(error) {
             emitError(error.localizedDescription)
-            if pendingMP3URL != nil {
-                try? FileManager.default.removeItem(at: outputFileURL)
-            }
             complete(status: 1)
             return
-        }
-
-        if let mp3URL = pendingMP3URL {
-            let status = record_encode_audio_file_to_mp3(
-                outputFileURL.path,
-                mp3URL.path
-            )
-            try? FileManager.default.removeItem(at: outputFileURL)
-            if status != 0 {
-                emitError("Could not encode the recording as MP3.")
-                complete(status: 1)
-                return
-            }
         }
 
         emit(["event": "saved", "path": options.outputPath])
@@ -1638,9 +1655,6 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
 
     private func finishDiscard(extra: URL? = nil) {
         var urls = [URL(fileURLWithPath: options.outputPath)]
-        if let pendingMP3URL {
-            urls.append(pendingMP3URL)
-        }
         if let captureURL {
             urls.append(captureURL)
         }

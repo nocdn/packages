@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface, emitKeypressEvents } from "node:readline";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+
+import { createFinalizeStatus } from "../src/finalize-status.js";
+import { chooseMicrophone, CliError } from "../src/microphones.js";
+
+const execFileAsync = promisify(execFile);
 
 const packageInfo = await readPackageInfo();
 
@@ -28,8 +34,11 @@ try {
     await record(args);
   }
 } catch (error) {
-  process.stderr.write(`Error: ${error.message}\n`);
-  process.exitCode = 1;
+  const exitCode = error instanceof CliError ? error.exitCode : 1;
+  process.stderr.write(
+    exitCode === 130 ? `${error.message}\n` : `Error: ${error.message}\n`,
+  );
+  process.exitCode = exitCode;
 }
 
 async function record(args) {
@@ -46,9 +55,14 @@ async function record(args) {
 
 async function runRecording(args) {
   const executable = await nativeExecutable();
+  await resolveMicrophone(args, executable);
   const outputPath = resolveOutputPath(args);
   await prepareOutputPath(outputPath);
   const nativeArgs = nativeRecordingArgs(args, outputPath);
+  const stagesMP3 =
+    (args.onlyAudio && !args.separateAudioTracks) ||
+    ((args.onlyMic || args.onlySystemAudio) &&
+      path.extname(outputPath).toLowerCase() === ".mp3");
 
   const child = spawn(executable, nativeArgs, {
     detached: true,
@@ -68,6 +82,7 @@ async function runRecording(args) {
     process.stdout,
     recordingSources(args),
   );
+  const finalizeStatus = createFinalizeStatus(process.stdout);
   const exitPromise = new Promise((resolve, reject) => {
     resolveExit = resolve;
     rejectExit = reject;
@@ -108,7 +123,10 @@ async function runRecording(args) {
       case "finalizing":
         stopping = true;
         liveStatus.stop();
-        process.stdout.write("\nFinalizing recording…\n");
+        finalizeStatus.start();
+        break;
+      case "finalize-progress":
+        finalizeStatus.update(event.percent);
         break;
       case "discarding":
         stopping = true;
@@ -120,18 +138,22 @@ async function runRecording(args) {
         sawSavedEvent = true;
         finished = true;
         liveStatus.stop();
+        finalizeStatus.end();
         process.stdout.write(`Saved: ${event.path}\n`);
         break;
       case "discarded":
         sawDiscardedEvent = true;
         finished = true;
         liveStatus.stop();
+        finalizeStatus.end();
         process.stdout.write("Discarded.\n");
         break;
       case "permission-required":
+        finalizeStatus.end();
         process.stderr.write(`${event.message}\n`);
         break;
       case "error":
+        finalizeStatus.end();
         process.stderr.write(`Recorder error: ${event.message}\n`);
         break;
       default:
@@ -198,7 +220,9 @@ async function runRecording(args) {
     }
     if (!forceQuitArmed) {
       forceQuitArmed = true;
-      process.stderr.write("Press Ctrl+C again to force quit.\n");
+      finalizeStatus.interrupt(() =>
+        process.stderr.write("Press Ctrl+C again to force quit.\n"),
+      );
       return;
     }
     child.kill("SIGKILL");
@@ -210,15 +234,17 @@ async function runRecording(args) {
     discard();
   };
   const handleStdinKeypress = (_input, key = {}) => {
+    // Raw mode turns Ctrl+C into a key, so handle it before the stopping
+    // check: a second press while finalizing must still reach force quit.
+    if (key.ctrl && key.name === "c") {
+      handleSignal();
+      return;
+    }
     if (stopping || finished) {
       return;
     }
     if (key.name === "return" || key.name === "enter") {
       stop();
-      return;
-    }
-    if (key.ctrl && key.name === "c") {
-      handleSignal();
       return;
     }
     if (key.name === "escape" || (key.ctrl && key.name === "d")) {
@@ -240,6 +266,7 @@ async function runRecording(args) {
     await exitPromise;
   } finally {
     liveStatus.stop();
+    finalizeStatus.end();
     process.removeListener("SIGINT", handleSignal);
     process.removeListener("SIGTERM", handleSignal);
     if (process.stdin.isTTY) {
@@ -249,13 +276,52 @@ async function runRecording(args) {
       process.stdin.pause();
     }
     child.stdin.end();
-    if (discarding || sawDiscardedEvent) {
+    if (!stagesMP3 && (discarding || sawDiscardedEvent)) {
       await removeIfExists(outputPath);
     }
     if (!finished && !sawSavedEvent && !sawDiscardedEvent) {
       output.close();
     }
   }
+}
+
+/**
+ * Turns a --mic name into the exact device ID the native helper should use,
+ * matching partial and fuzzy names and asking which one when several match.
+ */
+async function resolveMicrophone(args, executable) {
+  const usesMicrophone =
+    args.microphone && !args.onlySystemAudio && !args.onlyCamera;
+  if (!args.microphoneName || !usesMicrophone) {
+    return;
+  }
+
+  const device = await chooseMicrophone({
+    query: args.microphoneName,
+    devices: await listMicrophoneDevices(executable),
+    interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    input: process.stdin,
+    output: process.stderr,
+  });
+  args.microphoneName = device.id;
+}
+
+async function listMicrophoneDevices(executable) {
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(executable, ["--list-mics", "--json"], {
+      timeout: 15_000,
+    }));
+  } catch (error) {
+    throw new Error("Could not list microphones.", { cause: error });
+  }
+  const line = stdout
+    .split("\n")
+    .find((candidate) => candidate.trimStart().startsWith("["));
+  if (!line) {
+    throw new Error("Could not list microphones.");
+  }
+  return JSON.parse(line);
 }
 
 function createRecordingStatusRenderer(stream, sources) {
@@ -542,7 +608,7 @@ function parseArgs(argv, info) {
       continue;
     }
 
-    if (arg === "--only-audio" || arg === "--audio-only") {
+    if (arg === "--only-audio" || arg === "--audio-only" || arg === "--both") {
       args.onlyAudio = true;
       args.microphone = true;
       args.systemAudio = true;
@@ -1220,7 +1286,8 @@ Usage:
   ${command} [options]
   ${command} --only-mic
   ${command} --internal
-  ${command} --only-audio
+  ${command} --both
+  ${command} --internal --mic <name>
   ${command} --only-audio --separate-audio-tracks
   ${command} --only-camera
   ${command} mics | windows | cameras
@@ -1234,7 +1301,8 @@ Examples:
   ${command} --for 30s --in 3
   ${command} --only-mic
   ${command} --internal
-  ${command} --only-audio
+  ${command} --both
+  ${command} --internal --mic airpods
   ${command} --separate-audio-tracks
   ${command} --camera --hevc --quality high
   ${command} --codec hevc --video-bitrate 12m --audio-bitrate 192k --scale 0.75
@@ -1250,11 +1318,14 @@ Options:
       --only-system-audio, --system-audio-only, --internal, --internal-only
                                    Record only system/application audio as MP3.
                                    Add --mic <name> to also include the mic, same as --only-audio.
-      --only-audio, --audio-only   Record system audio and microphone as MP3, without video.
+      --both                       Record internal audio and the built-in Mac mic as one MP3.
+      --only-audio, --audio-only   Same as --both: system audio and microphone as MP3, no video.
       --separate-audio-tracks      Store system audio and microphone as separate editable tracks.
       --only-camera, --camera-only Record only the camera.
       --no-mic                     Disable microphone capture.
-      --mic <name>                 Select a microphone by name (default: built-in Mac mic).
+      --mic <name>                 Select a microphone (default: built-in Mac mic). Part of the
+                                   name works, such as mac or airpods; if several match,
+                                   you choose one by number.
       --list-mics                  List microphones that --mic can select.
       --no-system-audio            Disable system/application audio.
       --window, --app <name>       Capture a window by app or title instead of the display.
@@ -1276,6 +1347,8 @@ Options:
       --no-cursor                  Hide the mouse cursor.
 
 Recordings save to ~/Downloads with a timestamped name unless --output, --location, or --here is given.
+MP3 files are encoded during capture, so saving only flushes the last moment of audio.
+Finalizing shows its progress, for example "Finalizing… 45%".
 
 Keys:
   Enter                            Stop and save.

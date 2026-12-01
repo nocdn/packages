@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,7 @@ test("help is generated from package metadata and lists recorder options", () =>
   assert.match(result.stdout, /permissions/);
   assert.match(result.stdout, /default: 60/);
   assert.match(result.stdout, /MP3/);
+  assert.match(result.stdout, /MP3 files are encoded during capture/);
   assert.match(result.stdout, /Ctrl\+D/);
   assert.match(result.stdout, /Esc/);
   assert.match(result.stdout, /--window/);
@@ -45,6 +46,13 @@ test("help is generated from package metadata and lists recorder options", () =>
   assert.match(result.stdout, /--only-system-audio/);
   assert.match(result.stdout, /--only-audio/);
   assert.match(result.stdout, /--audio-only/);
+  assert.match(
+    result.stdout,
+    /--both +Record internal audio and the built-in Mac mic/,
+  );
+  assert.match(result.stdout, /--internal --mic airpods/);
+  assert.match(result.stdout, /if several match,\s+you choose one by number/);
+  assert.match(result.stdout, /Finalizing… 45%/);
   assert.match(result.stdout, /--separate-audio-tracks/);
   assert.match(result.stdout, /--internal/);
   assert.match(result.stdout, /--internal-only/);
@@ -281,6 +289,154 @@ test("SIGINT tells a fake helper to stop and save", macOSOnly, async () => {
   assert.doesNotMatch(stdout + rest, /Mic:  +\[/);
   assert.doesNotMatch(stdout + rest, /Duration: 00:00:00/);
   assert.doesNotMatch(stdout + rest, /Discarded/);
+});
+
+test(
+  "discarding a staged MP3 preserves a file created at the destination",
+  macOSOnly,
+  async (t) => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "record-discard-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const helper = path.join(directory, "fake-native");
+    const output = path.join(directory, "recording.mp3");
+    await writeFile(
+      helper,
+      `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+const path = process.argv[process.argv.indexOf("--output") + 1];
+writeFileSync(path, "another recording");
+console.log(JSON.stringify({ event: "discarded", path }));
+`,
+      { mode: 0o755 },
+    );
+
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, "--only-mic", "-o", output],
+      {
+        env: { ...process.env, RECORD_NATIVE: helper },
+        encoding: "utf8",
+        timeout: 5_000,
+      },
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Discarded/);
+    assert.equal(await readFile(output, "utf8"), "another recording");
+  },
+);
+
+async function writeLoggingHelper(t) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "record-mic-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const helper = path.join(directory, "fake-native");
+  const log = path.join(directory, "calls.jsonl");
+  await writeFile(
+    helper,
+    `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args.includes("--list-mics")) {
+  if (!args.includes("--json")) process.exit(1);
+  console.log(JSON.stringify([
+    { name: "MacBook Pro Microphone", id: "BuiltInMicrophoneDevice", builtIn: true, default: true },
+    { name: "AirPods Pro", id: "airpods-1", builtIn: false, default: false },
+    { name: "AirPods Pro - Find My", id: "airpods-2", builtIn: false, default: false },
+  ]));
+  process.exit(0);
+}
+const path = args[args.indexOf("--output") + 1];
+const micIndex = args.indexOf("--mic");
+const microphone = micIndex === -1 ? undefined : args[micIndex + 1];
+console.log(JSON.stringify({ event: "started", path, microphone }));
+console.log(JSON.stringify({ event: "finalizing" }));
+console.log(JSON.stringify({ event: "finalize-progress", percent: 45 }));
+console.log(JSON.stringify({ event: "finalize-progress", percent: 100 }));
+console.log(JSON.stringify({ event: "saved", path }));
+`,
+    { mode: 0o755 },
+  );
+  const calls = async () =>
+    (await readFile(log, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const runWith = (...args) =>
+    spawnSync(process.execPath, [cliPath, ...args, "--location", directory], {
+      encoding: "utf8",
+      env: { ...process.env, RECORD_NATIVE: helper },
+      timeout: 10_000,
+    });
+  return { calls, run: runWith };
+}
+
+test(
+  "--both records internal audio and the built-in mic",
+  macOSOnly,
+  async (t) => {
+    const helper = await writeLoggingHelper(t);
+    const result = helper.run("--both");
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Recording \[microphone, system audio\]/);
+    assert.match(result.stdout, /Saved: .*\.mp3/);
+    const [recording, ...rest] = await helper.calls();
+    assert.deepEqual(rest, []);
+    assert.ok(recording.includes("--only-audio"));
+    assert.ok(
+      !recording.includes("--mic"),
+      "the native default is the built-in mic",
+    );
+    assert.ok(!recording.includes("--separate-audio-tracks"));
+  },
+);
+
+test(
+  "--internal --mic resolves a partial name to the exact device",
+  macOSOnly,
+  async (t) => {
+    const helper = await writeLoggingHelper(t);
+    const result = helper.run("--internal", "--mic", "mac");
+
+    assert.equal(result.status, 0, result.stderr);
+    const [list, recording] = await helper.calls();
+    assert.deepEqual(list, ["--list-mics", "--json"]);
+    assert.ok(recording.includes("--only-audio"));
+    assert.equal(
+      recording[recording.indexOf("--mic") + 1],
+      "BuiltInMicrophoneDevice",
+    );
+    assert.match(result.stdout, /Microphone: BuiltInMicrophoneDevice/);
+  },
+);
+
+test(
+  "an ambiguous --mic without a terminal fails before recording",
+  macOSOnly,
+  async (t) => {
+    const helper = await writeLoggingHelper(t);
+    const result = helper.run("--both", "--mic", "airpods");
+
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.match(
+      result.stderr,
+      /Microphone "airpods" matches more than one device: AirPods Pro, AirPods Pro - Find My/,
+    );
+    assert.equal((await helper.calls()).length, 1, "no recording starts");
+  },
+);
+
+test("finalizing is reported without a terminal", macOSOnly, async (t) => {
+  const helper = await writeLoggingHelper(t);
+  const result = helper.run("--only-mic", "--mic", "AirPods Pro");
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\nFinalizing recording…\nSaved: /);
+  assert.doesNotMatch(result.stdout, /\x1b\[2K/);
+  const [, recording] = await helper.calls();
+  assert.equal(recording[recording.indexOf("--mic") + 1], "airpods-1");
 });
 
 async function writeFakeHelper() {

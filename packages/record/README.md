@@ -18,7 +18,8 @@ npx @nocdn/record
 npx @nocdn/record [options]
 npx @nocdn/record --only-mic
 npx @nocdn/record --internal
-npx @nocdn/record --only-audio
+npx @nocdn/record --both
+npx @nocdn/record --internal --mic mac
 npx @nocdn/record --only-audio --separate-audio-tracks
 npx @nocdn/record --window Safari
 npx @nocdn/record --region
@@ -39,11 +40,12 @@ npx @nocdn/record permissions
 | `--here`                                                                      | save into the current directory (same as `--location .`)                                                         |
 | `--only-mic`, `--mic-only`, `--microphone`                                    | record only the microphone as MP3                                                                                |
 | `--only-system-audio`, `--system-audio-only`, `--internal`, `--internal-only` | record only system/application audio as MP3 (add `--mic <name>` to also include the mic, same as `--only-audio`) |
+| `--both`                                                                      | record internal audio and the built-in Mac microphone as one MP3 (same as `--only-audio`)                        |
 | `--only-audio`, `--audio-only`                                                | record system/application audio and the microphone as MP3, without video                                         |
 | `--separate-audio-tracks`                                                     | store system audio and microphone as separate editable tracks instead of mixing them                             |
 | `--only-camera`, `--camera-only`                                              | record only the camera                                                                                           |
 | `--no-mic`                                                                    | disable microphone capture                                                                                       |
-| `--mic <name>`                                                                | select a microphone by name; default is the built-in Mac microphone, not the current system input                |
+| `--mic <name>`                                                                | select a microphone by full, partial, or fuzzy name; asks which one when several match (default: built-in mic)   |
 | `--list-mics`                                                                 | list microphones that `--mic` can select                                                                         |
 | `--no-system-audio`                                                           | disable system/application audio                                                                                 |
 | `--window`, `--app <name>`                                                    | capture a window by app or title instead of the whole display                                                    |
@@ -78,9 +80,10 @@ exact file path. Choose only one of them.
 `--only-mic` skips the screen and system audio and writes a timestamped `.mp3`
 file. `--only-system-audio` (also `--internal` or `--internal-only`) does the
 same for internal audio. `--internal --mic <name>` (for example
-`--internal --mic "MacBook"`) records internal audio plus that microphone,
-same as `--only-audio --mic <name>`. `--only-audio` combines internal audio and the
-microphone in one MP3 without video. `--only-camera` writes a camera-only movie.
+`--internal --mic mac`) records internal audio plus that microphone, same as
+`--only-audio --mic <name>`. `--both` (also `--only-audio`) combines internal
+audio and the built-in Mac microphone in one MP3 without video. `--only-camera`
+writes a camera-only movie.
 
 `--separate-audio-tracks` keeps internal audio and microphone audio on two
 independently editable tracks in the same file. With a screen recording, the
@@ -104,9 +107,27 @@ starts. `--camera` puts a face cam in the corner. `--hevc` and `--quality high`
 are the simple video knobs; `--codec`, `--scale`, `--video-bitrate`, and
 `--audio-bitrate` override them.
 
-Combine `--only-mic` or `--only-audio` with `--mic <name>` to pick a microphone,
-or `-o` to choose a path. Names can be a full device name or a unique substring,
-for example `--mic "AirPods"`.
+Combine `--only-mic`, `--internal`, or `--both` with `--mic <name>` to pick a
+microphone, or `-o` to choose a path. The name can be the full device name or
+any part of it, in any case: `--mic mac` finds "MacBook Air Microphone" and
+`--mic iphone` finds "Sam’s iPhone Microphone". Letters typed in order also
+match as a last resort, so `--mic mbam` still finds the MacBook microphone.
+`built-in` always means the built-in Mac microphone.
+
+When one microphone matches, recording starts with it. When several match, or
+none do, the command lists them and asks you to choose:
+
+```text
+"airpods" matches 2 microphones:
+  [1] AirPods Pro
+  [2] AirPods Pro - Find My
+Select device:
+```
+
+Type a number and press `Enter`. Anything else shows an error and asks again;
+`Esc` or `Ctrl+C` cancels. Without a terminal (in scripts or agents), an
+ambiguous or unknown name fails with exit code 2 and lists the matching devices
+instead of asking.
 
 List the devices `--mic` can use:
 
@@ -117,6 +138,24 @@ npx @nocdn/record mics
 Stop with `Enter` or `Ctrl+C` to finalize and save. `Ctrl+D` or `Esc` discards
 the recording and deletes the output file. A second `Ctrl+C` is an emergency
 force quit and may leave an unusable file.
+
+MP3 recordings are encoded at 48 kHz during capture and written to a hidden
+`.record-*.mp3` file in the destination folder. With both internal audio and a
+microphone, the two sources are resampled, aligned by timestamp, and mixed as
+they arrive, holding back only the last half-second to absorb out-of-order
+buffers. Saving flushes that remainder and renames the file to its final name,
+which takes well under a second however long the recording is. Discarding
+removes the temporary file. A force quit can leave the temporary file behind.
+
+While saving, the terminal shows `Finalizing… 45%`, counting the share of the
+captured audio already encoded. Video and multi-track recordings are finished by
+macOS in one step that reports no percentage, so they show the elapsed seconds
+instead.
+
+The recorder runs capture and encoding at the highest scheduling priority and
+opts out of App Nap, timer coalescing, background CPU priority, and disk I/O
+throttling until the recording is saved, so it keeps up in the background. It
+also keeps the Mac from idle-sleeping during a recording.
 
 During recording, the terminal keeps one live duration line above the controls
 hint. Each active audio source also gets a responsive ASCII peak meter, labeled
