@@ -8,6 +8,7 @@ import { parseArgs, styleText } from "node:util";
 
 import { generatePeerId } from "./crypto.js";
 import { DEFAULT_DISCOVERY_PORT, startDiscovery } from "./discovery.js";
+import { helpText, manText } from "./docs.js";
 import { performHandshake } from "./protocol.js";
 import {
   assertConfigPathWritable,
@@ -40,6 +41,7 @@ const DIAL_TIMEOUT_MS = 4_000;
 
 const options = {
   help: { type: "boolean", short: "h" },
+  man: { type: "boolean" },
   version: { type: "boolean", short: "v" },
   code: { type: "string", short: "c" },
   yes: { type: "boolean", short: "y" },
@@ -54,80 +56,6 @@ const options = {
 export async function readPackageInfo() {
   const url = new URL("../package.json", import.meta.url);
   return JSON.parse(await readFile(url, "utf8"));
-}
-
-function helpText(pkg, command) {
-  return `${pkg.name} ${pkg.version}
-
-${pkg.description}
-
-Both devices run ${command} on the same local network (macOS or Linux), discover
-each other automatically over LAN UDP, authenticate over an X25519 + AES-256-GCM
-control channel, and start a temporary unprivileged OpenSSH server (sshd) using
-ephemeral Ed25519 keys. No sudo, no ~/.ssh/config edits, and macOS Remote Login
-does not need to be enabled.
-
-Usage:
-  ${command} [code] [options]
-
-Options:
-  -c, --code <code>        Shared secret code to pair automatically without prompts
-  -y, --yes                Auto-accept the pairing confirmation on this side (prints the
-                           6-digit verification code so an interactive peer running bare
-                           "${command}" can confirm; works in non-TTY / AI agent shells)
-  -t, --timeout <duration> Auto-close the session on BOTH devices after a duration
-                           (seconds, or with a unit suffix: 30s, 10m, 1h)
-  -n, --name <name>        Host alias to advertise to the peer (default: local hostname)
-      --config <path>      Temporary SSH config path (default: ~/.cache/sshed/config)
-      --port <port>        UDP discovery port, 1024-65535 (default: ${DEFAULT_DISCOVERY_PORT})
-      --force              Overwrite an existing unmanaged file at --config
-      --no-sleep-prevent   Do not run caffeinate on macOS while connected
-  -h, --help               Show this help text
-  -v, --version            Show the version
-
-Pairing:
-  Interactive (TTY):
-    Run "${command}" with no code on both devices, then confirm the matching
-    6-digit verification code shown on both screens.
-
-  Agent / non-TTY pairing with an interactive peer:
-    Have the user run bare "${command}" on the other Mac, and run
-    "${command} --yes --timeout 15m" on this side. This side prints the 6-digit
-    verification code and auto-accepts; the user confirms on the other Mac.
-
-  Shared code (fully unattended on both sides):
-    Run "${command} <secret-code>" (or "--code <secret-code>") with the same code
-    on both devices. The code is never sent in plaintext on the network.
-
-Using the connection:
-  Once paired, ${command} writes a temporary SSH config (default ~/.cache/sshed/config)
-  with StrictHostKeyChecking=yes, BatchMode=yes, ControlMaster=auto, and the
-  remote host's alias plus the generic alias "peer":
-
-    ssh -F ~/.cache/sshed/config peer "<command>"
-    ssh -F ~/.cache/sshed/config <peer-name>
-    scp -F ~/.cache/sshed/config ./file peer:/tmp/
-
-  For AI agents / automation:
-    1. Start "${command} --yes --timeout 15m" in the background (or use a shared code).
-    2. Ask the user to run "${command}" on the other Mac and accept the prompt
-       (share the printed 6-digit verification code if asked).
-    3. Wait for ~/.cache/sshed/config to appear (or for "Connected to ..." on stdout).
-    4. Run commands via: ssh -F ~/.cache/sshed/config peer "<command>"
-    5. Stop ${command} (SIGINT/SIGTERM) when done, or let --timeout close both sides.
-
-Teardown & lifecycle:
-  Stopping or killing ${command} on EITHER device (Ctrl+C, SIGTERM, SIGHUP, SIGKILL,
-  or --timeout expiring on either side) terminates ${command} on BOTH devices, stops
-  both temporary sshd servers, closes any ControlMaster sockets, and removes all
-  ephemeral keys and ~/.cache/sshed/config. If both devices pass --timeout, the
-  shorter remaining duration applies to both.
-
-Exit codes:
-  0  Clean disconnect, timeout, or peer disconnect
-  1  Runtime error or unexpected connection loss
-  2  Usage error (invalid flags or missing --code without a TTY)
-`;
 }
 
 function styleOut(format, text, stream) {
@@ -274,6 +202,10 @@ export async function runCli(
 
   if (values.help) {
     stdout.write(helpText(pkg, command));
+    return 0;
+  }
+  if (values.man) {
+    stdout.write(manText(pkg, command));
     return 0;
   }
   if (values.version) {

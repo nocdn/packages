@@ -74,9 +74,22 @@ test("prints version and help", async () => {
   assert.match(help.stdout, /--timeout/);
   assert.match(help.stdout, /--code/);
   assert.match(help.stdout, /--yes/);
+  assert.match(help.stdout, /--man/);
+  assert.match(help.stdout, /Pairing modes:/);
   assert.match(help.stdout, /Using the connection:/);
+  assert.match(help.stdout, /AI agent workflow:/);
   assert.match(help.stdout, /Teardown & lifecycle:/);
   assert.match(help.stdout, /Exit codes:/);
+
+  const man = await invoke(["--man"]);
+  assert.equal(man.exitCode, 0);
+  assert.equal(man.stderr, "");
+  assert.match(man.stdout, /SSHED\(1\)/);
+  assert.match(man.stdout, /PAIRING MODES/);
+  assert.match(man.stdout, /AI AGENT WORKFLOW/);
+  assert.match(man.stdout, /HOW IT WORKS/);
+  assert.match(man.stdout, /SECURITY MODEL/);
+  assert.match(man.stdout, /TROUBLESHOOTING/);
 });
 
 test("rejects invalid flags and arguments with exit code 2", async () => {

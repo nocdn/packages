@@ -86,6 +86,7 @@ If both devices set a timeout, the shorter remaining duration wins.
 | `--port <port>`       | UDP discovery port (default: `45821`)                                |
 | `--force`             | Overwrite an existing file at `--config`                             |
 | `--no-sleep-prevent`  | Do not run `caffeinate` on macOS while connected                     |
+| `--man`               | Print the full technical manual                                      |
 | `-h, --help`          | Show help text                                                       |
 | `-v, --version`       | Show the version                                                     |
 
