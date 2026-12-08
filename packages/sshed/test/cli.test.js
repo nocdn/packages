@@ -26,7 +26,11 @@ import {
   parseBeaconMessage,
 } from "../src/discovery.js";
 import { performHandshake } from "../src/protocol.js";
-import { buildClientSshConfig, buildSshdConfig } from "../src/sshd.js";
+import {
+  buildClientSshConfig,
+  buildSshdConfig,
+  parseManagedConfigMetadata,
+} from "../src/sshd.js";
 import {
   defaultConfigPath,
   formatDisplayPath,
@@ -74,6 +78,7 @@ test("prints version and help", async () => {
   assert.match(help.stdout, /--timeout/);
   assert.match(help.stdout, /--code/);
   assert.match(help.stdout, /--yes/);
+  assert.match(help.stdout, /--stop/);
   assert.match(help.stdout, /--man/);
   assert.match(help.stdout, /Pairing modes:/);
   assert.match(help.stdout, /Using the connection:/);
@@ -117,6 +122,10 @@ test("rejects invalid flags and arguments with exit code 2", async () => {
   assert.equal(badName.exitCode, 2);
   assert.match(badName.stderr, /invalid --name/i);
 
+  const badStop = await invoke(["--stop", "--yes"]);
+  assert.equal(badStop.exitCode, 2);
+  assert.match(badStop.stderr, /--stop can only be combined with --config/i);
+
   const nonTtyWithoutCode = await invoke([]);
   assert.equal(nonTtyWithoutCode.exitCode, 2);
   assert.match(nonTtyWithoutCode.stderr, /--yes/);
@@ -131,6 +140,54 @@ test("refuses to overwrite an unmanaged existing --config without --force", asyn
     const result = await invoke(["--code", "abc", "--config", existing]);
     assert.equal(result.exitCode, 1);
     assert.match(result.stderr, /Refusing to overwrite/i);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("--stop handles missing config, unmanaged files, and stale sessions", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "sshed-stop-test-"));
+  try {
+    const missing = path.join(tmp, "missing.conf");
+    const missingRes = await invoke(["--stop", "--config", missing]);
+    assert.equal(missingRes.exitCode, 0);
+    assert.match(missingRes.stderr, /No active sshed session/i);
+
+    const unmanaged = path.join(tmp, "unmanaged.conf");
+    await writeFile(unmanaged, "Host prod\n  HostName 10.0.0.1\n", "utf8");
+    const unmanagedRes = await invoke(["--stop", "--config", unmanaged]);
+    assert.equal(unmanagedRes.exitCode, 1);
+    assert.match(unmanagedRes.stderr, /not created by sshed/i);
+
+    const staleDir = await mkdtemp(path.join(os.tmpdir(), "sshed-stale-"));
+    const staleConfig = path.join(tmp, "sshed", "config");
+    const cfgText = buildClientSshConfig({
+      peerAlias: "studio",
+      peerAddress: "127.0.0.1",
+      peerPort: 54321,
+      peerUsername: "alice",
+      clientPrivateKeyPath: path.join(staleDir, "client_key"),
+      knownHostsPath: path.join(staleDir, "known_hosts"),
+      controlPath: path.join(staleDir, "cm"),
+      sessionId: "dead-beef",
+      pid: 999999999,
+      runtimeDir: staleDir,
+    });
+    const meta = parseManagedConfigMetadata(cfgText);
+    assert.deepEqual(meta, {
+      sessionId: "dead-beef",
+      pid: 999999999,
+      runtimeDir: staleDir,
+    });
+
+    await import("node:fs/promises").then(({ mkdir }) =>
+      mkdir(path.dirname(staleConfig), { recursive: true }),
+    );
+    await writeFile(staleConfig, cfgText, "utf8");
+
+    const staleRes = await invoke(["--stop", "--config", staleConfig]);
+    assert.equal(staleRes.exitCode, 0);
+    assert.match(staleRes.stderr, /Cleaned up stale sshed session/i);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

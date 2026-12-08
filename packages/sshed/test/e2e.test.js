@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import dgram from "node:dgram";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -10,7 +10,11 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { runCli } from "../src/cli.js";
-import { findSshClientBinary, findSshdBinary } from "../src/sshd.js";
+import {
+  findSshClientBinary,
+  findSshdBinary,
+  parseManagedConfigMetadata,
+} from "../src/sshd.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -594,6 +598,22 @@ test(
       assert.equal(await fileExists(configA), true);
       assert.equal(await fileExists(configB), true);
 
+      const metaA = parseManagedConfigMetadata(await readFile(configA, "utf8"));
+      assert.ok(metaA?.runtimeDir);
+
+      // Find child A's sshd listener PID before hard-killing child A.
+      const { stdout: psBefore } = await execFileAsync(
+        "ps",
+        ["-eo", "pid=,args="],
+        { timeout: 5_000 },
+      );
+      const sshdMatch = psBefore
+        .split("\n")
+        .find((line) => line.includes(metaA.runtimeDir));
+      assert.ok(sshdMatch, `Expected sshd running for ${metaA.runtimeDir}`);
+      const sshdPidA = Number(sshdMatch.trim().split(/\s+/)[0]);
+      assert.ok(Number.isInteger(sshdPidA) && sshdPidA > 1);
+
       // Hard-kill child A with SIGKILL (no graceful shutdown frame possible).
       childA.kill("SIGKILL");
 
@@ -613,6 +633,125 @@ test(
         `Expected exit 1 on peer drop, stderr:\n${errB}`,
       );
       assert.match(errB, /Lost connection to kill-a/);
+      assert.equal(await fileExists(configB), false);
+
+      // Reaper must also kill child A's sshd and clean up configA + runtimeDir.
+      const reapDeadline = Date.now() + 5_000;
+      let sshdAlive = true;
+      while (Date.now() < reapDeadline) {
+        try {
+          process.kill(sshdPidA, 0);
+          sshdAlive = true;
+        } catch {
+          sshdAlive = false;
+        }
+        if (
+          !sshdAlive &&
+          !(await fileExists(configA)) &&
+          !(await fileExists(metaA.runtimeDir))
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(sshdAlive, false, `sshd ${sshdPidA} should be reaped`);
+      assert.equal(await fileExists(configA), false);
+      assert.equal(await fileExists(metaA.runtimeDir), false);
+    } finally {
+      try {
+        childA.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      try {
+        childB.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      await Promise.all([waitForExit(childA), waitForExit(childB)]);
+      await rm(tmp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "--stop gracefully terminates BOTH peers and removes temp configs",
+  { skip: !hasSshd },
+  async () => {
+    const bin = fileURLToPath(new URL("../bin/cli.js", import.meta.url));
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "sshed-stop-e2e-"));
+    const udpPort = await allocateUdpPort();
+    const configA = path.join(tmp, "a.conf");
+    const configB = path.join(tmp, "b.conf");
+    const code = `stop-test-${udpPort}`;
+
+    const childA = spawn(
+      process.execPath,
+      [
+        bin,
+        code,
+        "--name",
+        "stop-a",
+        "--config",
+        configA,
+        "--port",
+        String(udpPort),
+        "--no-sleep-prevent",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const childB = spawn(
+      process.execPath,
+      [
+        bin,
+        code,
+        "--name",
+        "stop-b",
+        "--config",
+        configB,
+        "--port",
+        String(udpPort),
+        "--no-sleep-prevent",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    const waitForExit = (child) =>
+      new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve({ code: child.exitCode, signal: child.signalCode });
+          return;
+        }
+        child.once("exit", (codeVal, signalVal) =>
+          resolve({ code: codeVal, signal: signalVal }),
+        );
+      });
+
+    try {
+      const deadline = Date.now() + 8_000;
+      while (
+        Date.now() < deadline &&
+        (!(await fileExists(configA)) || !(await fileExists(configB)))
+      ) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(await fileExists(configA), true);
+      assert.equal(await fileExists(configB), true);
+
+      const stopRes = await execFileAsync(
+        process.execPath,
+        [bin, "--stop", "--config", configA],
+        { timeout: 8_000 },
+      );
+      assert.match(stopRes.stderr, /Stopped sshed session/);
+
+      const [exitA, exitB] = await Promise.all([
+        waitForExit(childA),
+        waitForExit(childB),
+      ]);
+      assert.equal(exitA.code, 0);
+      assert.equal(exitB.code, 0);
+      assert.equal(await fileExists(configA), false);
       assert.equal(await fileExists(configB), false);
     } finally {
       try {

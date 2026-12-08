@@ -53,10 +53,11 @@ scp -F ~/.cache/sshed/config ./file <peer>:/tmp/
 
 Both `<peer>` (the remote device's alias) and the generic alias `peer` work.
 
-Press `Ctrl+C` (or send `SIGTERM`/`SIGHUP`, or even `SIGKILL`) on either device
-to close the session and stop `sshed` on **both** devices. All ephemeral keys,
-temporary directories, and `~/.cache/sshed/config` are removed automatically on
-exit.
+Press `Ctrl+C` (or run `npx --yes @nocdn/sshed@latest --stop`, or send
+`SIGTERM`/`SIGHUP`, or even `SIGKILL`) on either device to close the session and
+stop `sshed` on **both** devices. A lightweight reaper watchdog ensures that
+even a `SIGKILL` kills the temporary `sshd`, closes any `ControlMaster` socket,
+and removes all ephemeral keys and `~/.cache/sshed/config`.
 
 ### Auto-closing with `--timeout`
 
@@ -86,6 +87,7 @@ If both devices set a timeout, the shorter remaining duration wins.
 | `--port <port>`       | UDP discovery port (default: `45821`)                                |
 | `--force`             | Overwrite an existing file at `--config`                             |
 | `--no-sleep-prevent`  | Do not run `caffeinate` on macOS while connected                     |
+| `--stop`              | Stop the active session on both devices (or clean up stale files)    |
 | `--man`               | Print the full technical manual                                      |
 | `-h, --help`          | Show help text                                                       |
 | `-v, --version`       | Show the version                                                     |

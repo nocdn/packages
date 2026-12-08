@@ -17,7 +17,9 @@ import {
   findSshdBinary,
   generateEd25519KeyPair,
   startEphemeralSshd,
+  startSessionReaper,
   startSleepPrevention,
+  stopSessionFromConfig,
   writeClientSshConfig,
 } from "./sshd.js";
 import {
@@ -43,6 +45,7 @@ const options = {
   help: { type: "boolean", short: "h" },
   man: { type: "boolean" },
   version: { type: "boolean", short: "v" },
+  stop: { type: "boolean" },
   code: { type: "string", short: "c" },
   yes: { type: "boolean", short: "y" },
   timeout: { type: "string", short: "t" },
@@ -213,6 +216,46 @@ export async function runCli(
     return 0;
   }
 
+  if (values.stop) {
+    if (
+      positionals.length > 0 ||
+      values.code !== undefined ||
+      values.yes ||
+      values.timeout !== undefined ||
+      values.name !== undefined ||
+      values.port !== undefined ||
+      values.force ||
+      values["no-sleep-prevent"]
+    ) {
+      stderr.write(
+        `Error: --stop can only be combined with --config.\nRun ${command} --help for usage.\n`,
+      );
+      return 2;
+    }
+    const targetConfig = values.config
+      ? path.resolve(values.config)
+      : defaultConfigPath(env, homeDir);
+    const displayTarget = formatDisplayPath(targetConfig, homeDir);
+    try {
+      const sshClientPath = await findSshClientBinary();
+      const result = await stopSessionFromConfig({
+        configPath: targetConfig,
+        sshClientPath,
+      });
+      if (result.status === "not_found") {
+        stderr.write(`No active sshed session found (${displayTarget}).\n`);
+      } else if (result.status === "stopped") {
+        stderr.write(`Stopped sshed session (pid ${result.pid}).\n`);
+      } else {
+        stderr.write(`Cleaned up stale sshed session (${displayTarget}).\n`);
+      }
+      return 0;
+    } catch (error) {
+      stderr.write(`Error: ${error.message}\n`);
+      return 1;
+    }
+  }
+
   if (positionals.length > 1) {
     stderr.write(
       `Error: expected at most one shared code argument.\nRun ${command} --help for usage.\n`,
@@ -314,6 +357,7 @@ export async function runCli(
   let sshdHandle = null;
   let configHandle = null;
   let sleepGuard = null;
+  let reaper = null;
   let runtimeDir = null;
   let timeoutTimer = null;
   let pingTimer = null;
@@ -378,6 +422,10 @@ export async function runCli(
         // Best-effort temp cleanup.
       }
       runtimeDir = null;
+    }
+    if (reaper) {
+      reaper.disarm();
+      reaper = null;
     }
   };
 
@@ -588,7 +636,9 @@ export async function runCli(
     const peerName = paired.peerName;
     const peerAddress = paired.peerAddress;
 
+    reaper = startSessionReaper();
     runtimeDir = await mkdtemp(path.join(os.tmpdir(), "sshed-"));
+    reaper.update({ runtimeDir, sshClientPath });
     const hostKey = await generateEd25519KeyPair(
       runtimeDir,
       "host_key",
@@ -648,6 +698,7 @@ export async function runCli(
         }
       },
     });
+    reaper.update({ sshdPid: sshdHandle.process.pid });
 
     await activeChannel.send({
       type: "ssh_ready",
@@ -704,6 +755,11 @@ export async function runCli(
       sessionId,
       force: Boolean(values.force),
       sshClientPath,
+    });
+    reaper.update({
+      configPath,
+      sessionId,
+      parentExisted: configHandle.parentExisted,
     });
 
     if (!values["no-sleep-prevent"]) {

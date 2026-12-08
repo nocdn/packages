@@ -5,13 +5,16 @@ import {
   chmod,
   mkdir,
   readFile,
+  rm,
   rmdir,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
@@ -380,6 +383,8 @@ export function buildClientSshConfig({
   knownHostsPath,
   controlPath,
   sessionId,
+  pid = process.pid,
+  runtimeDir,
 }) {
   if (!isValidHostAlias(peerAlias)) {
     throw new Error(`Invalid peer host alias: ${peerAlias}`);
@@ -396,10 +401,21 @@ export function buildClientSshConfig({
 
   const hostLine =
     peerAlias === "peer" ? "Host peer" : `Host ${peerAlias} peer`;
+  const headerLines = [`${SSH_CONFIG_HEADER_PREFIX} (session: ${sessionId})`];
+  if (Number.isInteger(pid) && pid > 0) {
+    headerLines.push(`# pid: ${pid}`);
+  }
+  if (
+    typeof runtimeDir === "string" &&
+    runtimeDir.length > 0 &&
+    !/[\r\n\0]/.test(runtimeDir)
+  ) {
+    headerLines.push(`# runtime: ${runtimeDir}`);
+  }
+  headerLines.push("# Removed automatically when sshed exits.");
 
   return [
-    `${SSH_CONFIG_HEADER_PREFIX} (session: ${sessionId})`,
-    "# Removed automatically when sshed exits.",
+    ...headerLines,
     hostLine,
     `  HostName ${peerAddress}`,
     `  Port ${peerPort}`,
@@ -461,6 +477,8 @@ export async function writeClientSshConfig({
     knownHostsPath,
     controlPath,
     sessionId,
+    pid: process.pid,
+    runtimeDir,
   });
   await writeFile(configPath, content, { mode: 0o600 });
 
@@ -469,6 +487,7 @@ export async function writeClientSshConfig({
     configPath,
     knownHostsPath,
     controlPath,
+    parentExisted,
     async cleanup() {
       if (cleaned) {
         return;
@@ -532,5 +551,188 @@ export function startSleepPrevention(platform = process.platform) {
         // Ignore if already exited.
       }
     },
+  };
+}
+
+export function startSessionReaper() {
+  const reaperPath = fileURLToPath(new URL("./reaper.js", import.meta.url));
+  let child;
+  try {
+    child = spawn(process.execPath, [reaperPath], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    child.on("error", () => {
+      // Best-effort safety helper.
+    });
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if reaper already exited.
+    });
+    child.unref();
+  } catch {
+    return { update() {}, disarm() {} };
+  }
+
+  let disarmed = false;
+  return {
+    update(patch) {
+      if (disarmed || !child.stdin.writable) {
+        return;
+      }
+      try {
+        child.stdin.write(`${JSON.stringify({ type: "update", ...patch })}\n`);
+      } catch {
+        // Ignore write errors on closed pipe.
+      }
+    },
+    disarm() {
+      if (disarmed) {
+        return;
+      }
+      disarmed = true;
+      try {
+        if (child.stdin.writable) {
+          child.stdin.end(`${JSON.stringify({ type: "disarm" })}\n`);
+        }
+      } catch {
+        // Ignore if already closed.
+      }
+    },
+  };
+}
+
+export function parseManagedConfigMetadata(content) {
+  if (
+    typeof content !== "string" ||
+    !content.startsWith(SSH_CONFIG_HEADER_PREFIX)
+  ) {
+    return null;
+  }
+  const sessionMatch = /\(session:\s*([^)\r\n]+)\)/.exec(content);
+  const pidMatch = /^#\s*pid:\s*(\d+)\s*$/m.exec(content);
+  const runtimeMatch = /^#\s*runtime:\s*(.+?)\s*$/m.exec(content);
+  return {
+    sessionId: sessionMatch ? sessionMatch[1].trim() : null,
+    pid: pidMatch ? Number(pidMatch[1]) : null,
+    runtimeDir: runtimeMatch ? runtimeMatch[1].trim() : null,
+  };
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function isSafeTempRuntimeDir(dir) {
+  if (typeof dir !== "string" || dir.length === 0) {
+    return false;
+  }
+  const resolved = path.resolve(dir);
+  const tmpRoot = path.resolve(os.tmpdir());
+  return (
+    path.dirname(resolved) === tmpRoot &&
+    path.basename(resolved).startsWith("sshed-")
+  );
+}
+
+export async function stopSessionFromConfig({
+  configPath,
+  sshClientPath = "ssh",
+  waitMs = 4_000,
+}) {
+  let content;
+  try {
+    content = await readFile(configPath, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return { status: "not_found", pid: null };
+    }
+    throw new Error(`Could not read SSH config at ${configPath}.`, {
+      cause: error,
+    });
+  }
+
+  const meta = parseManagedConfigMetadata(content);
+  if (!meta) {
+    throw new Error(
+      `Refusing to touch ${configPath} because it was not created by sshed.`,
+    );
+  }
+
+  let signaledPid = null;
+  if (
+    Number.isInteger(meta.pid) &&
+    meta.pid > 1 &&
+    meta.pid !== process.pid &&
+    isProcessAlive(meta.pid)
+  ) {
+    signaledPid = meta.pid;
+    try {
+      process.kill(meta.pid, "SIGTERM");
+    } catch {
+      // Process exited right before kill.
+    }
+
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline && isProcessAlive(meta.pid)) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    const fileDeadline = Date.now() + 500;
+    while (Date.now() < fileDeadline) {
+      try {
+        await access(configPath, fsConstants.F_OK);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        return { status: "stopped", pid: signaledPid };
+      }
+    }
+  }
+
+  try {
+    await execFileAsync(
+      sshClientPath,
+      ["-F", configPath, "-O", "exit", "peer"],
+      {
+        timeout: 1_500,
+      },
+    );
+  } catch {
+    // No active ControlMaster socket.
+  }
+
+  try {
+    const latest = await readFile(configPath, "utf8");
+    if (latest.startsWith(SSH_CONFIG_HEADER_PREFIX)) {
+      await unlink(configPath);
+    }
+  } catch {
+    // Already removed.
+  }
+
+  const parentDir = path.dirname(configPath);
+  if (path.basename(parentDir) === "sshed") {
+    try {
+      await rmdir(parentDir);
+    } catch {
+      // Directory not empty or already removed.
+    }
+  }
+
+  if (isSafeTempRuntimeDir(meta.runtimeDir)) {
+    try {
+      await rm(meta.runtimeDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  return {
+    status: signaledPid ? "stopped" : "cleaned_stale",
+    pid: signaledPid ?? meta.pid,
   };
 }

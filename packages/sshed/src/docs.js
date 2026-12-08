@@ -27,6 +27,8 @@ Options:
       --port <port>        UDP discovery port, 1024-65535 (default: ${DEFAULT_DISCOVERY_PORT})
       --force              Overwrite an existing unmanaged file at --config
       --no-sleep-prevent   Do not run caffeinate on macOS while connected
+      --stop               Gracefully stop the active session (closes both devices)
+                           or clean up stale files at --config
       --man                Print the full technical manual (architecture, security,
                            AI agent workflow, troubleshooting)
   -h, --help               Show this help text
@@ -69,7 +71,7 @@ AI agent workflow:
      verification code printed to stderr once discovered).
   3. Wait for ~/.cache/sshed/config to exist (or "Connected to ..." on stdout).
   4. Run commands with: ssh -F ~/.cache/sshed/config peer "<command>"
-  5. Stop ${command} (SIGINT/SIGTERM) when done, or let --timeout close both Macs.
+  5. Stop ${command} cleanly with "${command} --stop" when done, or let --timeout close both Macs.
 
 Teardown & lifecycle:
   Stopping or killing ${command} on EITHER device (Ctrl+C, SIGTERM, SIGHUP,
@@ -96,6 +98,7 @@ NAME
 SYNOPSIS
     ${command} [code] [options]
     ${command} --yes [--timeout <duration>]
+    ${command} --stop [--config <path>]
     ${command} --help | --man | --version
 
 DESCRIPTION
@@ -182,6 +185,12 @@ OPTIONS
         On macOS, ${command} runs "caffeinate -i -w <pid>" while connected so
         idle sleep does not drop the SSH session. Pass this flag to disable it.
 
+    --stop
+        Gracefully stop the running local ${command} session recorded in
+        ~/.cache/sshed/config (or --config), which disconnects and stops BOTH
+        devices. If the recorded process is already gone, cleans up any stale
+        ControlMaster socket, config file, and temporary directory.
+
     --man
         Print this manual and exit 0.
 
@@ -237,9 +246,9 @@ AI AGENT WORKFLOW
            ssh -F ~/.cache/sshed/config peer "<command>"
        BatchMode=yes and StrictHostKeyChecking=yes (pinned to the peer's
        ephemeral host key) guarantee ssh never hangs on prompts.
-    5. When finished, send SIGINT or SIGTERM to ${command} (or let --timeout
-       expire). Both Macs immediately close sshd, exit ${command}, and remove
-       all temporary keys and configs.
+    5. When finished, run "${command} --stop" (or send SIGINT/SIGTERM, or let
+       --timeout expire). Both Macs immediately close sshd, exit ${command}, and
+       remove all temporary keys and configs.
 
 HOW IT WORKS
     1. Control server & LAN discovery
@@ -317,8 +326,10 @@ COORDINATED TEARDOWN & TIMEOUTS
     - --timeout expiring on either Mac:
       sends an encrypted timeout shutdown frame and exits 0 on BOTH Macs.
     - Hard kill (SIGKILL / kill -9) on either Mac:
-      the OS closes the TCP control socket; the surviving peer detects the
-      disconnect immediately, cleans up, and exits 1.
+      a detached pipe-EOF reaper watchdog immediately detects parent exit and
+      kills the local sshd, closes ControlMaster, and deletes the temporary
+      config and runtime directory; meanwhile the OS closes the TCP control
+      socket so the surviving peer also disconnects, cleans up, and exits 1.
     - Wi-Fi drop or power loss:
       the surviving peer times out after 10 seconds without heartbeats, cleans
       up, and exits 1.
