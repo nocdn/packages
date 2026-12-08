@@ -73,6 +73,7 @@ test("prints version and help", async () => {
   assert.match(help.stdout, /Usage:/);
   assert.match(help.stdout, /--timeout/);
   assert.match(help.stdout, /--code/);
+  assert.match(help.stdout, /--yes/);
   assert.match(help.stdout, /Using the connection:/);
   assert.match(help.stdout, /Teardown & lifecycle:/);
   assert.match(help.stdout, /Exit codes:/);
@@ -105,7 +106,8 @@ test("rejects invalid flags and arguments with exit code 2", async () => {
 
   const nonTtyWithoutCode = await invoke([]);
   assert.equal(nonTtyWithoutCode.exitCode, 2);
-  assert.match(nonTtyWithoutCode.stderr, /--code is required/i);
+  assert.match(nonTtyWithoutCode.stderr, /--yes/);
+  assert.match(nonTtyWithoutCode.stderr, /--code/);
 });
 
 test("refuses to overwrite an unmanaged existing --config without --force", async () => {

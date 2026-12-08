@@ -371,6 +371,116 @@ test(
 );
 
 test(
+  "non-TTY --yes peer pairs with a bare interactive peer and prints the verification code",
+  { skip: !hasSshd },
+  async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "sshed-yes-"));
+    const portA = await allocateUdpPort();
+    const portB = await allocateUdpPort();
+    const configA = path.join(tmp, "agent.conf");
+    const configB = path.join(tmp, "mac.conf");
+    const abortA = new AbortController();
+
+    let errAgent = "";
+    let seenCodeMac = null;
+    let resolveConnA;
+    let resolveConnB;
+    const connA = new Promise((r) => (resolveConnA = r));
+    const connB = new Promise((r) => (resolveConnB = r));
+
+    try {
+      // Agent side: non-TTY, uses --yes, no shared code.
+      const runAgent = runCli(
+        [
+          "--yes",
+          "--name",
+          "agent-host",
+          "--config",
+          configA,
+          "--port",
+          String(portA),
+          "--no-sleep-prevent",
+        ],
+        {
+          packageInfo,
+          registerSignals: false,
+          signal: abortA.signal,
+          listenAddress: "127.0.0.1",
+          discoveryOptions: {
+            bindAddress: "127.0.0.1",
+            targetPort: portB,
+            targetAddresses: ["127.0.0.1"],
+            multicastAddress: null,
+            intervalMs: 100,
+          },
+          stdin: { isTTY: false },
+          stdout: { isTTY: false, write: () => {} },
+          stderr: { isTTY: false, write: (c) => (errAgent += c) },
+          onConnected: resolveConnA,
+        },
+      );
+
+      // Human side: bare command (no code, no --yes), interactive confirm.
+      const runMac = runCli(
+        [
+          "--name",
+          "other-mac",
+          "--config",
+          configB,
+          "--port",
+          String(portB),
+          "--no-sleep-prevent",
+        ],
+        {
+          packageInfo,
+          registerSignals: false,
+          listenAddress: "127.0.0.1",
+          discoveryOptions: {
+            bindAddress: "127.0.0.1",
+            targetPort: portA,
+            targetAddresses: ["127.0.0.1"],
+            multicastAddress: null,
+            intervalMs: 100,
+          },
+          confirmPair: async ({ verificationCode }) => {
+            seenCodeMac = verificationCode;
+            return true;
+          },
+          stdout: { isTTY: true, write: () => {} },
+          stderr: { isTTY: true, write: () => {} },
+          onConnected: resolveConnB,
+        },
+      );
+
+      await Promise.all([connA, connB]);
+      assert.ok(seenCodeMac);
+      assert.ok(
+        errAgent.includes(seenCodeMac),
+        `Agent stderr should show verification code ${seenCodeMac}:\n${errAgent}`,
+      );
+      assert.match(errAgent, /Auto-accepted \(--yes\)/);
+
+      const res = await execFileAsync(
+        sshClientPath,
+        ["-F", configA, "peer", 'echo "AGENT_YES_OK"'],
+        { timeout: 10_000 },
+      );
+      assert.equal(res.stdout.trim(), "AGENT_YES_OK");
+
+      abortA.abort();
+      const [exitA, exitB] = await Promise.all([runAgent, runMac]);
+      assert.equal(exitA, 0);
+      assert.equal(exitB, 0);
+      assert.equal(await fileExists(configA), false);
+      assert.equal(await fileExists(configB), false);
+    } finally {
+      abortA.abort();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
   "waiting timeout exits cleanly when no peer appears",
   { skip: !hasSshd },
   async () => {

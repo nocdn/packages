@@ -42,6 +42,7 @@ const options = {
   help: { type: "boolean", short: "h" },
   version: { type: "boolean", short: "v" },
   code: { type: "string", short: "c" },
+  yes: { type: "boolean", short: "y" },
   timeout: { type: "string", short: "t" },
   name: { type: "string", short: "n" },
   config: { type: "string" },
@@ -71,7 +72,9 @@ Usage:
 
 Options:
   -c, --code <code>        Shared secret code to pair automatically without prompts
-                           (required when stdin/stdout is not a TTY)
+  -y, --yes                Auto-accept the pairing confirmation on this side (prints the
+                           6-digit verification code so an interactive peer running bare
+                           "${command}" can confirm; works in non-TTY / AI agent shells)
   -t, --timeout <duration> Auto-close the session on BOTH devices after a duration
                            (seconds, or with a unit suffix: 30s, 10m, 1h)
   -n, --name <name>        Host alias to advertise to the peer (default: local hostname)
@@ -87,7 +90,12 @@ Pairing:
     Run "${command}" with no code on both devices, then confirm the matching
     6-digit verification code shown on both screens.
 
-  Shared code (non-interactive, scripts, AI agents):
+  Agent / non-TTY pairing with an interactive peer:
+    Have the user run bare "${command}" on the other Mac, and run
+    "${command} --yes --timeout 15m" on this side. This side prints the 6-digit
+    verification code and auto-accepts; the user confirms on the other Mac.
+
+  Shared code (fully unattended on both sides):
     Run "${command} <secret-code>" (or "--code <secret-code>") with the same code
     on both devices. The code is never sent in plaintext on the network.
 
@@ -101,8 +109,9 @@ Using the connection:
     scp -F ~/.cache/sshed/config ./file peer:/tmp/
 
   For AI agents / automation:
-    1. Start "${command} <shared-code> --timeout 15m" in the background.
-    2. Have the peer run "${command} <shared-code>".
+    1. Start "${command} --yes --timeout 15m" in the background (or use a shared code).
+    2. Ask the user to run "${command}" on the other Mac and accept the prompt
+       (share the printed 6-digit verification code if asked).
     3. Wait for ~/.cache/sshed/config to appear (or for "Connected to ..." on stdout).
     4. Run commands via: ssh -F ~/.cache/sshed/config peer "<command>"
     5. Stop ${command} (SIGINT/SIGTERM) when done, or let --timeout close both sides.
@@ -331,9 +340,9 @@ export async function runCli(
   }
 
   const isInteractive = Boolean(stdin.isTTY && stdout.isTTY);
-  if (!code && !confirmPair && !isInteractive) {
+  if (!code && !values.yes && !confirmPair && !isInteractive) {
     stderr.write(
-      `Error: --code is required when not running in an interactive terminal.\nRun ${command} --help for usage.\n`,
+      `Error: pass --yes (to pair with an interactive peer) or --code <secret> when not running in an interactive terminal.\nRun ${command} --help for usage.\n`,
     );
     return 2;
   }
@@ -515,6 +524,19 @@ export async function runCli(
         }
         handshakeInFlight = true;
         try {
+          const autoConfirm = async ({
+            peerName,
+            peerAddress,
+            verificationCode,
+          }) => {
+            stderr.write(
+              `\nFound ${styleOut("bold", peerName, stderr)} (${peerAddress})\n` +
+                `Verification code: ${styleOut(["bold", "cyan"], verificationCode, stderr)}\n` +
+                `Auto-accepted (--yes); waiting for ${peerName} to confirm...\n`,
+            );
+            return true;
+          };
+
           const result = await performHandshake({
             socket,
             isInitiator,
@@ -524,9 +546,13 @@ export async function runCli(
             signal: abortController.signal,
             confirmPair:
               confirmPair ??
-              ((info) => defaultConfirmPair({ ...info, stdin, stderr })),
+              (values.yes
+                ? autoConfirm
+                : (info) => defaultConfirmPair({ ...info, stdin, stderr })),
             onWaitingForPeer: (name) => {
-              stderr.write(`Waiting for ${name} to confirm...\n`);
+              if (!values.yes) {
+                stderr.write(`Waiting for ${name} to confirm...\n`);
+              }
             },
           });
           settle(resolve, { outcome: "paired", ...result });

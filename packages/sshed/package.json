@@ -1,6 +1,6 @@
 {
   "name": "@nocdn/sshed",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Open a temporary peer-to-peer SSH connection between two devices on your local network.",
   "license": "MIT",
   "keywords": [

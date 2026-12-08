@@ -22,8 +22,18 @@ and display a matching 6-digit verification code. Confirm on both devices and
 each machine exposes a temporary, unprivileged `sshd` accessible only by the
 other peer's ephemeral Ed25519 key.
 
-To pair automatically without an interactive prompt (useful for scripts or
-non-TTY runs), pass the same shared code on both devices:
+To pair from a non-interactive shell or AI agent while the other Mac runs bare
+`npx @nocdn/sshed` (no code needed), pass `-y` / `--yes`:
+
+```sh
+npx --yes @nocdn/sshed --yes --timeout 15m
+```
+
+This prints the 6-digit verification code and auto-accepts on the agent side
+while you confirm `y` on the other Mac.
+
+To pair fully unattended on both devices without any prompts, pass the same
+shared code on both devices:
 
 ```sh
 npx @nocdn/sshed studio-pair
@@ -69,6 +79,7 @@ If both devices set a timeout, the shorter remaining duration wins.
 | --------------------- | -------------------------------------------------------------------- |
 | `[code]`              | Positional shorthand for `--code`                                    |
 | `-c, --code <code>`   | Shared secret code to pair automatically without prompts             |
+| `-y, --yes`           | Auto-accept pairing on this side (pairs with bare interactive peer)  |
 | `-t, --timeout <dur>` | Auto-close the session on both devices (seconds, or e.g. `5m`, `1h`) |
 | `-n, --name <name>`   | Host alias to advertise to the peer (default: sanitized hostname)    |
 | `--config <path>`     | Temporary SSH config path (default: `~/.cache/sshed/config`)         |
