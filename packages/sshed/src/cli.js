@@ -409,11 +409,12 @@ export async function runCli(
     tcpServer = bound.server;
     const controlPort = bound.port;
 
+    const versionLabel = `${command} v${pkg.version}`;
     const timeoutNote =
       timeoutMs !== null ? ` (timeout: ${formatDuration(timeoutMs)})` : "";
     const modeNote = code ? " with shared code" : "";
     stderr.write(
-      `Waiting for a peer on the local network${modeNote}... ` +
+      `${styleOut("dim", versionLabel, stderr)} — Waiting for a peer on the local network${modeNote}... ` +
         `[${selfName}]${timeoutNote}\n`,
     );
 
@@ -718,7 +719,8 @@ export async function runCli(
     const aliasHint = peerName === "peer" ? "peer" : `${peerName} (or peer)`;
 
     stdout.write(
-      `\n${styleOut(["bold", "green"], `Connected to ${peerName}`, stdout)} (${peerAddress})${expiryBanner}\n\n` +
+      `\n${styleOut(["bold", "green"], `Connected to ${peerName}`, stdout)} (${peerAddress}) ` +
+        `${styleOut("dim", `(${versionLabel})`, stdout)}${expiryBanner}\n\n` +
         `  ssh -F ${quotedConfig} ${peerName} "<command>"\n` +
         `  ssh -F ${quotedConfig} ${peerName}\n` +
         `  scp -F ${quotedConfig} ./file ${peerName}:/tmp/\n\n` +
