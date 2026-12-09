@@ -462,7 +462,7 @@ export async function runCli(
       timeoutMs !== null ? ` (timeout: ${formatDuration(timeoutMs)})` : "";
     const modeNote = code ? " with shared code" : "";
     stderr.write(
-      `${styleOut("dim", versionLabel, stderr)} — Waiting for a peer on the local network${modeNote}... ` +
+      `${styleOut("dim", versionLabel, stderr)}: Waiting for a peer on the local network${modeNote}... ` +
         `[${selfName}]${timeoutNote}\n`,
     );
 

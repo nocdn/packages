@@ -176,9 +176,9 @@ test(
       assert.equal(exitB, 0, `B stderr:\n${errB}`);
       assert.match(outA, /Connected to mac-b/);
       assert.doesNotMatch(outA, /sshed v0\.0\.1/);
-      assert.match(errA, /sshed v0\.0\.1 — Waiting for a peer/);
+      assert.match(errA, /sshed v0\.0\.1: Waiting for a peer/);
       assert.match(outB, /Connected to mac-a/);
-      assert.match(errB, /sshed v0\.0\.1 — Waiting for a peer/);
+      assert.match(errB, /sshed v0\.0\.1: Waiting for a peer/);
       assert.match(errB, /Disconnected by mac-a/);
 
       // Both temporary configs must be completely cleaned up.
