@@ -11,8 +11,13 @@ AES-256-GCM control channel, and each starts a temporary, unprivileged OpenSSH
 server (sshd) using ephemeral Ed25519 keys. No sudo, no ~/.ssh/config edits,
 and macOS "Remote Login" does not need to be enabled.
 
+On different networks, one device runs "${command} --external" to open a free
+Cloudflare quick tunnel and prints a one-line join command for the other.
+
 Usage:
   ${command} [code] [options]
+  ${command} --external [options]
+  ${command} --join <address> <code> [options]
 
 Options:
   -c, --code <code>        Shared secret code to pair automatically without prompts
@@ -22,6 +27,9 @@ Options:
   -t, --timeout <duration> Auto-close the session on BOTH devices after a duration
                            (seconds, or with unit suffix: 30s, 10m, 1h). If both
                            devices pass --timeout, the shorter remaining time wins.
+  -e, --external           Different networks: open a Cloudflare quick tunnel and
+                           print a join command with a 6-digit code (needs cloudflared)
+  -j, --join <address>     Join a tunnel opened with --external (also pass its code)
   -n, --name <name>        Host alias advertised to the peer (default: local hostname)
       --config <path>      Temporary SSH config path (default: ~/.cache/sshed/config)
       --port <port>        UDP discovery port, 1024-65535 (default: ${DEFAULT_DISCOVERY_PORT})
@@ -51,6 +59,14 @@ Pairing modes:
        Device B:  ${command} studio-pair
      No prompts on either side. The code is never broadcast in plaintext.
 
+  4. Different networks (Cloudflare quick tunnel; cloudflared on both devices):
+       Mac A:  ${command} --external
+               prints: npx ${pkg.name}@latest --join <words>.trycloudflare.com 123456
+       Mac B:  npx ${pkg.name}@latest --join <words>.trycloudflare.com 123456
+     No Cloudflare account needed. A new address takes ~30s to go live, and
+     ${command} waits for that before printing the join line. Three wrong codes
+     close the tunnel. Install cloudflared with: brew install cloudflared
+
 Using the connection:
   Once paired, ${command} writes ~/.cache/sshed/config (mode 0600) with
   StrictHostKeyChecking=yes, BatchMode=yes, ControlMaster=auto, the peer's host
@@ -72,6 +88,9 @@ AI agent workflow:
   3. Wait for ~/.cache/sshed/config to exist (or "Connected to ..." on stdout).
   4. Run commands with: ssh -F ~/.cache/sshed/config peer "<command>"
   5. Stop ${command} cleanly with "${command} --stop" when done, or let --timeout close both Macs.
+  Different networks: if the user gives you a "--join <address> <code>" line,
+  run it in the background with --timeout 15m instead of steps 1-2, then
+  continue from step 3. It connects within a few seconds, with no prompts.
 
 Teardown & lifecycle:
   Stopping or killing ${command} on EITHER device (Ctrl+C, SIGTERM, SIGHUP,
@@ -82,7 +101,8 @@ Teardown & lifecycle:
 Exit codes:
   0  Clean disconnect, timeout, or peer disconnect
   1  Runtime error or unexpected connection loss
-  2  Usage error (invalid flags or missing --yes/--code without a TTY)
+  2  Usage error (invalid flags, missing --yes/--code without a TTY, or
+     --join without its code)
 
 Run "${command} --man" for the full manual.
 `;
@@ -98,6 +118,8 @@ NAME
 SYNOPSIS
     ${command} [code] [options]
     ${command} --yes [--timeout <duration>]
+    ${command} --external [--timeout <duration>]
+    ${command} --join <address> <code> [--timeout <duration>]
     ${command} --stop [--config <path>]
     ${command} --help | --man | --version
 
@@ -113,6 +135,10 @@ DESCRIPTION
 
     Nothing in ~/.ssh is modified, sudo is never used, and macOS "Remote Login"
     does not need to be enabled in System Settings.
+
+    Devices on different networks connect through a free Cloudflare quick
+    tunnel instead (--external on one device, --join on the other); see
+    DIFFERENT NETWORKS below.
 
 PAIRING MODES
     1. Interactive pairing (default in a TTY)
@@ -140,6 +166,15 @@ PAIRING MODES
        code via scrypt-hardened transcript-bound HMACs. Zero prompts on either
        side; suitable for scripts, CI, or multiple simultaneous pairs on one LAN.
 
+    4. Different networks (--external and --join)
+       One device runs "${command} --external". It opens a Cloudflare quick
+       tunnel, waits until the new address resolves in public DNS, and prints:
+
+           npx ${pkg.name}@latest --join <words>.trycloudflare.com 123456
+
+       Run that line on the other device. Zero prompts on either side. See
+       DIFFERENT NETWORKS for how it works.
+
 OPTIONS
     [code]
         Positional shorthand for --code <code>. Cannot be combined with --code.
@@ -161,6 +196,19 @@ OPTIONS
         shorter remaining time wins), reaching zero sends a coordinated shutdown
         and stops ${command} on BOTH devices.
 
+    -e, --external
+        Open a Cloudflare quick tunnel (no account needed) so a device on
+        another network can join. Prints the join command, with a random
+        6-digit code, to stdout once the address works. Pass --code to choose
+        your own code instead. Requires cloudflared.
+
+    -j, --join <address>
+        Join a tunnel opened by "${command} --external". Accepts the full
+        https:// URL, the hostname, or just the words before
+        .trycloudflare.com. Pass the code as the positional argument or with
+        --code; in a terminal, ${command} asks for it if it is missing.
+        Requires cloudflared.
+
     -n, --name <name>
         Host alias advertised to the peer (letters, numbers, dots, underscores,
         hyphens; max 64 chars). Defaults to the sanitized local hostname with
@@ -174,6 +222,7 @@ OPTIONS
 
     --port <port>
         UDP port used for LAN discovery (1024-65535, default ${DEFAULT_DISCOVERY_PORT}).
+        Not used with --external or --join.
         Use a custom port if ${DEFAULT_DISCOVERY_PORT} is occupied or to isolate
         separate test sessions.
 
@@ -250,6 +299,12 @@ AI AGENT WORKFLOW
        --timeout expire). Both Macs immediately close sshd, exit ${command}, and
        remove all temporary keys and configs.
 
+    Different networks: if the user hands you a line such as
+           npx ${pkg.name}@latest --join <words>.trycloudflare.com 123456
+    run it in the background with --timeout 15m appended, wait for
+    ~/.cache/sshed/config, and continue from step 4. Nobody needs to confirm
+    anything; the code in the line is the authorization.
+
 HOW IT WORKS
     1. Control server & LAN discovery
        Each peer binds a TCP control server on an ephemeral port and broadcasts
@@ -287,6 +342,45 @@ HOW IT WORKS
        3 seconds (10-second liveness timeout). Any graceful stop, timeout, or
        abrupt crash/SIGKILL tears down both sides.
 
+DIFFERENT NETWORKS
+    --external and --join reuse the same encrypted control channel, the same
+    ephemeral sshd setup, and the same coordinated teardown. Only the transport
+    changes:
+
+    1. Tunnel host (--external)
+       Binds the control server to 127.0.0.1 only and runs
+       "cloudflared tunnel --url tcp://127.0.0.1:<port>" with an empty config
+       (so ~/.cloudflared/config.yml is never used). Cloudflare assigns a random
+       <words>.trycloudflare.com address. ${command} polls public DNS resolvers
+       until that address resolves (often ~30s) before printing the join line,
+       so the joiner's DNS never caches a "no such host" answer.
+
+    2. Joiner (--join)
+       Runs "cloudflared access tcp --hostname <address>", which listens on a
+       local port and carries each connection to the tunnel over a WebSocket.
+       If the address is not reachable yet, ${command} retries for up to a
+       minute.
+
+    3. Code check
+       The joiner proves it knows the code first (the same scrypt-hardened,
+       transcript-bound proof as --code). The host never sends a proof to a
+       peer that has not passed, so a wrong guess teaches an attacker nothing.
+       After 3 wrong codes the host closes the tunnel and exits 1.
+
+    4. SSH through the tunnel
+       Both sshd servers listen on 127.0.0.1 only. After pairing, the host
+       sends a random 256-bit stream token over the encrypted channel. Every
+       SSH connection through the tunnel opens a new stream that must start
+       with that token; anything else is dropped before it reaches sshd.
+       The joiner reaches the host's sshd through a local relay port.
+       The host reaches the joiner's sshd by asking it, over the control
+       channel, to open a stream back through the tunnel. The generated SSH
+       config points at those local relay ports, so the ssh commands are the
+       same as on a LAN.
+
+    Expect about 50ms per round trip and a few MB/s, depending on both
+    connections. ControlMaster keeps repeated ssh commands fast.
+
 SECURITY MODEL
     - Zero plaintext secrets on the wire: shared codes use HMAC tags during
       discovery and scrypt (N=16384, r=8, p=1) transcript-bound proofs after
@@ -299,6 +393,10 @@ SECURITY MODEL
     - Least privilege: sshd runs as your normal user (never root), accepts only
       your username and the peer's single ephemeral key, and is never started
       until pairing succeeds.
+    - Tunnels: the quick tunnel address is public, so nothing reaches sshd
+      without the 6-digit code (3 tries) and then the per-session stream token.
+      Traffic passes through Cloudflare's network; SSH stays end-to-end
+      encrypted between the two devices.
     - Input sanitization: peer aliases, usernames, ports, IP addresses, and
       public keys are strictly validated before writing any SSH config file.
 
@@ -352,6 +450,16 @@ TROUBLESHOOTING
           "sudo dnf install openssh-server"). You do not need to enable or start
           the system sshd service; ${command} only needs the binary installed.
 
+    "--external and --join need cloudflared"
+        - Install it on both devices: brew install cloudflared (macOS), or see
+          https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
+
+    "Can't reach <address> yet" when joining
+        - Check the address was copied fully and that "${command} --external" is
+          still running on the other device. ${command} retries for a minute.
+        - Joining before the host printed its join line can leave a cached
+          "no such host" answer in your DNS for a few minutes; wait and retry.
+
     Running multiple sessions at once
         - Pass distinct --code, --port, and --config values for each pair so
           configs and discovery beacons do not overlap.
@@ -359,9 +467,10 @@ TROUBLESHOOTING
 EXIT CODES
     0   Clean exit: --help, --man, --version, user disconnect, peer disconnect,
         declined pairing, or --timeout expiry.
-    1   Runtime error: missing sshd/ssh-keygen, wrong shared code, unmanaged
+    1   Runtime error: missing sshd/ssh-keygen/cloudflared, wrong shared code,
+        3 wrong codes on a tunnel, an unreachable --join address, unmanaged
         --config file collision, or unexpected peer/network drop.
-    2   Usage error: unknown option, invalid flag value, or non-TTY launch
-        without --yes or --code.
+    2   Usage error: unknown option, invalid flag value, non-TTY launch
+        without --yes or --code, or --join without its code.
 `;
 }

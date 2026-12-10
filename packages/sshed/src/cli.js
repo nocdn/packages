@@ -9,6 +9,15 @@ import { parseArgs, styleText } from "node:util";
 import { generatePeerId } from "./crypto.js";
 import { DEFAULT_DISCOVERY_PORT, startDiscovery } from "./discovery.js";
 import { helpText, manText } from "./docs.js";
+import {
+  defaultExternalTransport,
+  generateJoinCode,
+  generateStreamToken,
+  isValidStreamToken,
+  normalizeJoinTarget,
+  startHostRelay,
+  startJoinRelay,
+} from "./external.js";
 import { performHandshake } from "./protocol.js";
 import {
   assertConfigPathWritable,
@@ -40,12 +49,19 @@ const LIVENESS_TIMEOUT_MS = 10_000;
 const FALLBACK_DIAL_DELAY_MS = 2_500;
 const DIAL_RETRY_COOLDOWN_MS = 3_000;
 const DIAL_TIMEOUT_MS = 4_000;
+const MAX_WRONG_CODES = 3;
+const JOIN_RETRY_WINDOW_MS = 60_000;
+const JOIN_RETRY_DELAY_MS = 2_000;
+const TUNNEL_FLUSH_WAIT_MS = 1_500;
+const TUNNEL_LABEL = "via Cloudflare Tunnel";
 
 const options = {
   help: { type: "boolean", short: "h" },
   man: { type: "boolean" },
   version: { type: "boolean", short: "v" },
   stop: { type: "boolean" },
+  external: { type: "boolean", short: "e" },
+  join: { type: "string", short: "j" },
   code: { type: "string", short: "c" },
   yes: { type: "boolean", short: "y" },
   timeout: { type: "string", short: "t" },
@@ -108,6 +124,28 @@ async function defaultConfirmPair({
     }
     rl.close();
   }
+}
+
+async function defaultPromptJoinCode({ stdin, stderr }) {
+  const rl = createInterface({ input: stdin, output: stderr });
+  try {
+    return (await rl.question("Code shown on the other Mac: ")).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+function delay(ms, signal) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    timer.unref();
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 function listenTcpServer(bindAddress = "0.0.0.0") {
@@ -184,6 +222,8 @@ export async function runCli(
     discoveryOptions = {},
     listenAddress,
     onConnected,
+    externalTransport = defaultExternalTransport,
+    promptJoinCode = defaultPromptJoinCode,
   } = {},
 ) {
   const pkg = packageInfo ?? (await readPackageInfo());
@@ -225,7 +265,9 @@ export async function runCli(
       values.name !== undefined ||
       values.port !== undefined ||
       values.force ||
-      values["no-sleep-prevent"]
+      values["no-sleep-prevent"] ||
+      values.external ||
+      values.join !== undefined
     ) {
       stderr.write(
         `Error: --stop can only be combined with --config.\nRun ${command} --help for usage.\n`,
@@ -269,10 +311,35 @@ export async function runCli(
     return 2;
   }
 
-  const code = values.code ?? positionals[0] ?? null;
+  let code = values.code ?? positionals[0] ?? null;
   if (code !== null && code.trim() === "") {
     stderr.write(
       `Error: shared code must not be empty.\nRun ${command} --help for usage.\n`,
+    );
+    return 2;
+  }
+
+  if (values.external && values.join !== undefined) {
+    stderr.write(
+      `Error: use either --external (open a tunnel here) or --join (connect to one), not both.\nRun ${command} --help for usage.\n`,
+    );
+    return 2;
+  }
+  let joinHost = null;
+  if (values.join !== undefined) {
+    try {
+      joinHost = normalizeJoinTarget(values.join);
+    } catch (error) {
+      stderr.write(
+        `Error: ${error.message}\nRun ${command} --help for usage.\n`,
+      );
+      return 2;
+    }
+  }
+  const mode = values.external ? "host" : joinHost ? "join" : "lan";
+  if (mode !== "lan" && values.port !== undefined) {
+    stderr.write(
+      `Error: --port only applies to local network discovery, not --external or --join.\nRun ${command} --help for usage.\n`,
     );
     return 2;
   }
@@ -315,9 +382,21 @@ export async function runCli(
   }
 
   const isInteractive = Boolean(stdin.isTTY && stdout.isTTY);
-  if (!code && !values.yes && !confirmPair && !isInteractive) {
+  if (
+    mode === "lan" &&
+    !code &&
+    !values.yes &&
+    !confirmPair &&
+    !isInteractive
+  ) {
     stderr.write(
       `Error: pass --yes (to pair with an interactive peer) or --code <secret> when not running in an interactive terminal.\nRun ${command} --help for usage.\n`,
+    );
+    return 2;
+  }
+  if (mode === "join" && !code && !isInteractive) {
+    stderr.write(
+      `Error: --join needs the code printed by "${command} --external", e.g. ${command} --join ${joinHost} 123456\nRun ${command} --help for usage.\n`,
     );
     return 2;
   }
@@ -334,16 +413,34 @@ export async function runCli(
   let sshdPath;
   let sshKeygenPath;
   let sshClientPath;
+  let cloudflaredPath = null;
   try {
     sshdPath = await findSshdBinary(platform);
     sshKeygenPath = await findSshKeygenBinary();
     sshClientPath = await findSshClientBinary();
+    if (mode !== "lan") {
+      cloudflaredPath = await externalTransport.findCloudflared(env);
+    }
     await assertConfigPathWritable(configPath, {
       force: Boolean(values.force),
     });
   } catch (error) {
     stderr.write(`Error: ${error.message}\n`);
     return 1;
+  }
+
+  if (mode === "host" && !code) {
+    code = generateJoinCode();
+  }
+  if (mode === "join" && !code) {
+    code = await promptJoinCode({ stdin, stderr });
+    if (!code) {
+      stderr.write("Error: no code entered.\n");
+      return 2;
+    }
+  }
+  if (mode !== "lan") {
+    code = code.trim();
   }
 
   const selfPeerId = generatePeerId();
@@ -364,6 +461,11 @@ export async function runCli(
   let livenessTimer = null;
   let cleanedUp = false;
   let finishSession = null;
+  let tunnelHandle = null;
+  let accessHandle = null;
+  let relay = null;
+  let failPairing = null;
+  const helperPids = [];
 
   const clearTimers = () => {
     if (timeoutTimer) {
@@ -402,6 +504,18 @@ export async function runCli(
     if (activeChannel) {
       activeChannel.close();
       activeChannel = null;
+    }
+    if (relay) {
+      relay.close();
+      relay = null;
+    }
+    if (tunnelHandle) {
+      await tunnelHandle.stop();
+      tunnelHandle = null;
+    }
+    if (accessHandle) {
+      await accessHandle.stop();
+      accessHandle = null;
     }
     if (sleepGuard) {
       sleepGuard.stop();
@@ -452,31 +566,39 @@ export async function runCli(
   const remainingMsNow = () =>
     deadlineAt !== null ? Math.max(0, deadlineAt - Date.now()) : null;
 
-  try {
-    const bound = await listenTcpServer(listenAddress ?? "0.0.0.0");
-    tcpServer = bound.server;
-    const controlPort = bound.port;
+  const versionLabel = styleOut("dim", `${command} v${pkg.version}`, stderr);
+  const timeoutNote =
+    timeoutMs !== null ? ` (timeout: ${formatDuration(timeoutMs)})` : "";
 
-    const versionLabel = `${command} v${pkg.version}`;
-    const timeoutNote =
-      timeoutMs !== null ? ` (timeout: ${formatDuration(timeoutMs)})` : "";
-    const modeNote = code ? " with shared code" : "";
-    stderr.write(
-      `${styleOut("dim", versionLabel, stderr)}: Waiting for a peer on the local network${modeNote}... ` +
-        `[${selfName}]${timeoutNote}\n`,
-    );
+  const prepareRuntime = async () => {
+    reaper ??= startSessionReaper();
+    runtimeDir ??= await mkdtemp(path.join(os.tmpdir(), "sshed-"));
+    reaper.update({ runtimeDir, sshClientPath });
+  };
 
-    const paired = await new Promise((resolve, reject) => {
+  const trackHelperPid = (pid) => {
+    helperPids.push(pid);
+    reaper?.update({ helperPids });
+  };
+
+  const onHelperExit = (what) => () => {
+    if (finishSession) {
+      finishSession({ type: "tunnel_closed", what });
+    } else if (failPairing) {
+      failPairing(new Error(`${what} exited unexpectedly.`));
+    }
+  };
+
+  // Tunnel pairing honours Ctrl+C and --timeout the same way LAN discovery does.
+  const waitForPairing = (work) =>
+    new Promise((resolve, reject) => {
       let settled = false;
-      let handshakeInFlight = false;
-      const seenPeers = new Map();
-      const dialCooldown = new Map();
-
       const settle = (fn, value) => {
         if (settled) {
           return;
         }
         settled = true;
+        failPairing = null;
         abortController.signal.removeEventListener("abort", onAbort);
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
@@ -484,12 +606,13 @@ export async function runCli(
         }
         fn(value);
       };
-
-      const onAbort = () => {
-        settle(resolve, { outcome: "aborted" });
-      };
+      const onAbort = () => settle(resolve, { outcome: "aborted" });
+      failPairing = (error) => settle(reject, error);
+      if (abortController.signal.aborted) {
+        onAbort();
+        return;
+      }
       abortController.signal.addEventListener("abort", onAbort, { once: true });
-
       if (deadlineAt !== null) {
         timeoutTimer = setTimeout(() => {
           settle(resolve, { outcome: "timeout_waiting" });
@@ -497,130 +620,361 @@ export async function runCli(
         }, remainingMsNow());
         timeoutTimer.unref();
       }
+      work().then(
+        (value) => settle(resolve, value),
+        (error) => settle(reject, error),
+      );
+    });
 
-      const tryHandshake = async (socket, isInitiator) => {
-        if (settled || handshakeInFlight) {
+  const pairAsTunnelHost = async () => {
+    const bound = await listenTcpServer("127.0.0.1");
+    tcpServer = bound.server;
+    stderr.write(
+      `${versionLabel}: Opening a Cloudflare tunnel... [${selfName}]${timeoutNote}\n`,
+    );
+    await prepareRuntime();
+    tunnelHandle = await externalTransport.startTunnel({
+      cloudflaredPath,
+      localPort: bound.port,
+      runtimeDir,
+      env,
+      signal: abortController.signal,
+      onSpawn: trackHelperPid,
+      onExit: onHelperExit("The Cloudflare tunnel"),
+    });
+    if (cleanedUp || abortController.signal.aborted) {
+      await tunnelHandle.stop();
+      return { outcome: "aborted" };
+    }
+
+    stderr.write(
+      `Tunnel address: ${tunnelHandle.hostname}\n` +
+        "Waiting for the address to go live (new addresses take about 30 seconds)...\n",
+    );
+    const live = await externalTransport.waitForDns(tunnelHandle.hostname, {
+      signal: abortController.signal,
+    });
+    if (abortController.signal.aborted) {
+      return { outcome: "aborted" };
+    }
+    if (!live) {
+      stderr.write(
+        "Warning: the address is not in public DNS yet, so joining may need a few retries.\n",
+      );
+    }
+    stdout.write(
+      `\n${styleOut(["bold", "green"], "Tunnel ready.", stdout)} On the other Mac run:\n` +
+        `  npx ${pkg.name}@latest --join ${tunnelHandle.hostname} ${shellQuoteArg(code)}\n\n`,
+    );
+    stderr.write("Waiting for the other Mac to join...\n");
+
+    return new Promise((resolve, reject) => {
+      let inFlight = false;
+      let done = false;
+      let wrongCodes = 0;
+      tcpServer.on("connection", async (socket) => {
+        if (done || inFlight) {
           socket.destroy();
           return;
         }
-        handshakeInFlight = true;
+        inFlight = true;
         try {
-          const autoConfirm = async ({
-            peerName,
-            peerAddress,
-            verificationCode,
-          }) => {
-            stderr.write(
-              `\nFound ${styleOut("bold", peerName, stderr)} (${peerAddress})\n` +
-                `Verification code: ${styleOut(["bold", "cyan"], verificationCode, stderr)}\n` +
-                `Auto-accepted (--yes); waiting for ${peerName} to confirm...\n`,
-            );
-            return true;
-          };
-
           const result = await performHandshake({
             socket,
-            isInitiator,
+            isInitiator: false,
             selfPeerId,
             selfName,
             code,
             signal: abortController.signal,
-            confirmPair:
-              confirmPair ??
-              (values.yes
-                ? autoConfirm
-                : (info) => defaultConfirmPair({ ...info, stdin, stderr })),
-            onWaitingForPeer: (name) => {
-              if (!values.yes) {
-                stderr.write(`Waiting for ${name} to confirm...\n`);
-              }
-            },
           });
-          settle(resolve, { outcome: "paired", ...result });
+          done = true;
+          resolve({ outcome: "paired", ...result });
         } catch (error) {
-          if (settled || abortController.signal.aborted) {
+          inFlight = false;
+          if (done || abortController.signal.aborted) {
             return;
           }
-          if (
-            /declined/i.test(error.message) ||
-            /shared code/i.test(error.message)
-          ) {
-            settle(reject, error);
+          // Only a wrong code counts; dropped or garbled connections do not.
+          if (!/shared code/i.test(error.message)) {
             return;
           }
-          // Transient peer error; resume listening for peers.
-          handshakeInFlight = false;
+          wrongCodes += 1;
+          if (wrongCodes >= MAX_WRONG_CODES) {
+            done = true;
+            reject(
+              new Error(
+                `${MAX_WRONG_CODES} wrong codes. Closed the tunnel so nobody else can try.`,
+              ),
+            );
+            return;
+          }
+          stderr.write(
+            `Someone tried to join with the wrong code (${wrongCodes} of ${MAX_WRONG_CODES} attempts).\n`,
+          );
         }
-      };
-
-      tcpServer.on("connection", (socket) => {
-        void tryHandshake(socket, false);
       });
+    });
+  };
 
-      const dialPeer = async (peer) => {
-        if (settled || handshakeInFlight) {
-          return;
+  const pairAsJoiner = async () => {
+    stderr.write(
+      `${versionLabel}: Joining ${joinHost}... [${selfName}]${timeoutNote}\n`,
+    );
+    await prepareRuntime();
+    accessHandle = await externalTransport.startAccess({
+      cloudflaredPath,
+      hostname: joinHost,
+      env,
+      signal: abortController.signal,
+      onSpawn: trackHelperPid,
+      onExit: onHelperExit("cloudflared"),
+    });
+    if (cleanedUp || abortController.signal.aborted) {
+      await accessHandle.stop();
+      return { outcome: "aborted" };
+    }
+
+    const giveUpAt = Date.now() + JOIN_RETRY_WINDOW_MS;
+    let warned = false;
+    for (;;) {
+      try {
+        const socket = await connectTcp("127.0.0.1", accessHandle.port);
+        const result = await performHandshake({
+          socket,
+          isInitiator: true,
+          selfPeerId,
+          selfName,
+          code,
+          signal: abortController.signal,
+        });
+        return { outcome: "paired", ...result };
+      } catch (error) {
+        if (abortController.signal.aborted) {
+          return { outcome: "aborted" };
         }
-        const now = Date.now();
-        const lastDial = dialCooldown.get(peer.peerId) ?? 0;
-        if (now - lastDial < DIAL_RETRY_COOLDOWN_MS) {
-          return;
+        if (/rejected the shared code/i.test(error.message)) {
+          throw new Error(
+            `Wrong code. Use the code printed by "${command} --external" on the other Mac.`,
+            { cause: error },
+          );
         }
-        dialCooldown.set(peer.peerId, now);
-        try {
-          const socket = await connectTcp(peer.address, peer.controlPort);
+        if (/shared code/i.test(error.message)) {
+          throw error;
+        }
+        if (Date.now() >= giveUpAt) {
+          const detail = accessHandle.lastError?.();
+          throw new Error(
+            `Could not reach ${joinHost}. Check the address, and that "${command} --external" is still running on the other Mac.` +
+              (detail ? ` Last cloudflared error: ${detail}` : ""),
+            { cause: error },
+          );
+        }
+        if (!warned) {
+          warned = true;
+          stderr.write(
+            `Can't reach ${joinHost} yet. Retrying for up to a minute...\n`,
+          );
+        }
+        await delay(JOIN_RETRY_DELAY_MS, abortController.signal);
+      }
+    }
+  };
+
+  // In tunnel modes, wait briefly after a shutdown frame so cloudflared can
+  // deliver it before it is stopped.
+  const sendShutdown = async (reason) => {
+    const channel = activeChannel;
+    if (!channel) {
+      return;
+    }
+    await channel.send({ type: "shutdown", reason });
+    if (mode !== "lan" && !channel.closed) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, TUNNEL_FLUSH_WAIT_MS);
+        timer.unref();
+        channel.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  };
+
+  try {
+    let paired;
+    if (mode !== "lan") {
+      paired = await waitForPairing(
+        mode === "host" ? pairAsTunnelHost : pairAsJoiner,
+      );
+    } else {
+      const bound = await listenTcpServer(listenAddress ?? "0.0.0.0");
+      tcpServer = bound.server;
+      const controlPort = bound.port;
+
+      const modeNote = code ? " with shared code" : "";
+      stderr.write(
+        `${versionLabel}: Waiting for a peer on the local network${modeNote}... ` +
+          `[${selfName}]${timeoutNote}\n`,
+      );
+
+      paired = await new Promise((resolve, reject) => {
+        let settled = false;
+        let handshakeInFlight = false;
+        const seenPeers = new Map();
+        const dialCooldown = new Map();
+
+        const settle = (fn, value) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          abortController.signal.removeEventListener("abort", onAbort);
+          if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          fn(value);
+        };
+
+        const onAbort = () => {
+          settle(resolve, { outcome: "aborted" });
+        };
+        abortController.signal.addEventListener("abort", onAbort, {
+          once: true,
+        });
+
+        if (deadlineAt !== null) {
+          timeoutTimer = setTimeout(() => {
+            settle(resolve, { outcome: "timeout_waiting" });
+            abortController.abort();
+          }, remainingMsNow());
+          timeoutTimer.unref();
+        }
+
+        const tryHandshake = async (socket, isInitiator) => {
           if (settled || handshakeInFlight) {
             socket.destroy();
             return;
           }
-          void tryHandshake(socket, true);
-        } catch {
-          // Will retry on subsequent beacon if still waiting.
-        }
-      };
+          handshakeInFlight = true;
+          try {
+            const autoConfirm = async ({
+              peerName,
+              peerAddress,
+              verificationCode,
+            }) => {
+              stderr.write(
+                `\nFound ${styleOut("bold", peerName, stderr)} (${peerAddress})\n` +
+                  `Verification code: ${styleOut(["bold", "cyan"], verificationCode, stderr)}\n` +
+                  `Auto-accepted (--yes); waiting for ${peerName} to confirm...\n`,
+              );
+              return true;
+            };
 
-      startDiscovery({
-        peerId: selfPeerId,
-        name: selfName,
-        controlPort,
-        code,
-        discoveryPort,
-        ...discoveryOptions,
-        onPeer: (peer) => {
+            const result = await performHandshake({
+              socket,
+              isInitiator,
+              selfPeerId,
+              selfName,
+              code,
+              signal: abortController.signal,
+              confirmPair:
+                confirmPair ??
+                (values.yes
+                  ? autoConfirm
+                  : (info) => defaultConfirmPair({ ...info, stdin, stderr })),
+              onWaitingForPeer: (name) => {
+                if (!values.yes) {
+                  stderr.write(`Waiting for ${name} to confirm...\n`);
+                }
+              },
+            });
+            settle(resolve, { outcome: "paired", ...result });
+          } catch (error) {
+            if (settled || abortController.signal.aborted) {
+              return;
+            }
+            if (
+              /declined/i.test(error.message) ||
+              /shared code/i.test(error.message)
+            ) {
+              settle(reject, error);
+              return;
+            }
+            // Transient peer error; resume listening for peers.
+            handshakeInFlight = false;
+          }
+        };
+
+        tcpServer.on("connection", (socket) => {
+          void tryHandshake(socket, false);
+        });
+
+        const dialPeer = async (peer) => {
           if (settled || handshakeInFlight) {
             return;
           }
           const now = Date.now();
-          if (!seenPeers.has(peer.peerId)) {
-            seenPeers.set(peer.peerId, now);
+          const lastDial = dialCooldown.get(peer.peerId) ?? 0;
+          if (now - lastDial < DIAL_RETRY_COOLDOWN_MS) {
+            return;
           }
-          const shouldInitiate = selfPeerId < peer.peerId;
-          const waitedLongEnough =
-            now - seenPeers.get(peer.peerId) >= FALLBACK_DIAL_DELAY_MS;
-          if (shouldInitiate || waitedLongEnough) {
-            void dialPeer(peer);
+          dialCooldown.set(peer.peerId, now);
+          try {
+            const socket = await connectTcp(peer.address, peer.controlPort);
+            if (settled || handshakeInFlight) {
+              socket.destroy();
+              return;
+            }
+            void tryHandshake(socket, true);
+          } catch {
+            // Will retry on subsequent beacon if still waiting.
           }
-        },
-      })
-        .then((handle) => {
-          if (settled) {
-            handle.stop();
-          } else {
-            discovery = handle;
-          }
-        })
-        .catch((error) => {
-          settle(reject, error);
-        });
-    });
+        };
 
-    if (discovery) {
-      discovery.stop();
-      discovery = null;
-    }
-    if (tcpServer) {
-      tcpServer.close();
-      tcpServer = null;
+        startDiscovery({
+          peerId: selfPeerId,
+          name: selfName,
+          controlPort,
+          code,
+          discoveryPort,
+          ...discoveryOptions,
+          onPeer: (peer) => {
+            if (settled || handshakeInFlight) {
+              return;
+            }
+            const now = Date.now();
+            if (!seenPeers.has(peer.peerId)) {
+              seenPeers.set(peer.peerId, now);
+            }
+            const shouldInitiate = selfPeerId < peer.peerId;
+            const waitedLongEnough =
+              now - seenPeers.get(peer.peerId) >= FALLBACK_DIAL_DELAY_MS;
+            if (shouldInitiate || waitedLongEnough) {
+              void dialPeer(peer);
+            }
+          },
+        })
+          .then((handle) => {
+            if (settled) {
+              handle.stop();
+            } else {
+              discovery = handle;
+            }
+          })
+          .catch((error) => {
+            settle(reject, error);
+          });
+      });
+
+      if (discovery) {
+        discovery.stop();
+        discovery = null;
+      }
+      if (tcpServer) {
+        tcpServer.close();
+        tcpServer = null;
+      }
     }
 
     if (paired.outcome === "aborted") {
@@ -635,10 +989,9 @@ export async function runCli(
     activeChannel = paired.channel;
     const peerName = paired.peerName;
     const peerAddress = paired.peerAddress;
+    const peerLabel = mode === "lan" ? peerAddress : TUNNEL_LABEL;
 
-    reaper = startSessionReaper();
-    runtimeDir = await mkdtemp(path.join(os.tmpdir(), "sshed-"));
-    reaper.update({ runtimeDir, sshClientPath });
+    await prepareRuntime();
     const hostKey = await generateEd25519KeyPair(
       runtimeDir,
       "host_key",
@@ -690,7 +1043,8 @@ export async function runCli(
       authorizedKeysPath,
       username,
       envPath: env.PATH,
-      listenAddress,
+      // Through a tunnel, sshd is only reached via the relay, never the LAN.
+      listenAddress: mode === "lan" ? listenAddress : "127.0.0.1",
       onUnexpectedExit: (info) => {
         sshdUnexpectedExit = info;
         if (finishSession) {
@@ -700,6 +1054,18 @@ export async function runCli(
     });
     reaper.update({ sshdPid: sshdHandle.process.pid });
 
+    let streamToken = null;
+    if (mode === "host") {
+      streamToken = generateStreamToken();
+      relay = await startHostRelay({
+        controlServer: tcpServer,
+        streamToken,
+        sshdPort: sshdHandle.port,
+        requestReverseStream: (id) =>
+          activeChannel?.send({ type: "open_stream", id }),
+      });
+    }
+
     await activeChannel.send({
       type: "ssh_ready",
       sshPort: sshdHandle.port,
@@ -707,6 +1073,7 @@ export async function runCli(
       username,
       name: selfName,
       remainingMs: remainingMsNow(),
+      ...(streamToken ? { streamToken } : {}),
     });
 
     const peerReadyMsg = await activeChannel.nextMessage({
@@ -723,9 +1090,18 @@ export async function runCli(
       peerReadyMsg.sshPort < 1 ||
       peerReadyMsg.sshPort > 65535 ||
       !isValidPublicKey(peerReadyMsg.hostPublicKey) ||
-      !isValidUsername(peerReadyMsg.username)
+      !isValidUsername(peerReadyMsg.username) ||
+      (mode === "join" && !isValidStreamToken(peerReadyMsg.streamToken))
     ) {
       throw new Error("Peer sent invalid SSH server details.");
+    }
+
+    if (mode === "join") {
+      relay = await startJoinRelay({
+        accessPort: accessHandle.port,
+        streamToken: peerReadyMsg.streamToken,
+        sshdPort: sshdHandle.port,
+      });
     }
 
     const effectiveRemainingMs = computeEffectiveRemainingMs(
@@ -737,7 +1113,7 @@ export async function runCli(
     }
 
     if (effectiveRemainingMs === 0) {
-      await activeChannel.send({ type: "shutdown", reason: "timeout" });
+      await sendShutdown("timeout");
       stderr.write("Session timed out — closed on both devices.\n");
       return 0;
     }
@@ -747,8 +1123,8 @@ export async function runCli(
       configPath,
       runtimeDir,
       peerAlias: peerName,
-      peerAddress,
-      peerPort: peerReadyMsg.sshPort,
+      peerAddress: mode === "lan" ? peerAddress : "127.0.0.1",
+      peerPort: mode === "lan" ? peerReadyMsg.sshPort : relay.localPort,
       peerUsername: peerReadyMsg.username,
       clientPrivateKeyPath: clientKey.privateKeyPath,
       peerHostPublicKey: peerReadyMsg.hostPublicKey,
@@ -775,7 +1151,7 @@ export async function runCli(
     const aliasHint = peerName === "peer" ? "peer" : `${peerName} (or peer)`;
 
     stdout.write(
-      `\n${styleOut(["bold", "green"], `Connected to ${peerName}`, stdout)} (${peerAddress})${expiryBanner}\n\n` +
+      `\n${styleOut(["bold", "green"], `Connected to ${peerName}`, stdout)} (${peerLabel})${expiryBanner}\n\n` +
         `  ssh -F ${quotedConfig} ${peerName} "<command>"\n` +
         `  ssh -F ${quotedConfig} ${peerName}\n` +
         `  scp -F ${quotedConfig} ./file ${peerName}:/tmp/\n\n` +
@@ -786,6 +1162,7 @@ export async function runCli(
 
     if (typeof onConnected === "function") {
       onConnected({
+        mode,
         peerName,
         peerAddress,
         peerPort: peerReadyMsg.sshPort,
@@ -796,7 +1173,7 @@ export async function runCli(
     }
 
     if (sshdUnexpectedExit) {
-      await activeChannel.send({ type: "shutdown", reason: "error" });
+      await sendShutdown("error");
       stderr.write("Error: temporary sshd exited unexpectedly.\n");
       return 1;
     }
@@ -844,6 +1221,8 @@ export async function runCli(
         resetLiveness();
         if (msg.type === "ping") {
           void activeChannel?.send({ type: "pong" });
+        } else if (msg.type === "open_stream" && mode === "join") {
+          void relay?.openReverseStream(msg.id);
         } else if (msg.type === "shutdown") {
           finish({ type: "peer_shutdown", reason: msg.reason });
         }
@@ -859,12 +1238,12 @@ export async function runCli(
     });
 
     if (outcome.type === "local_timeout") {
-      await activeChannel.send({ type: "shutdown", reason: "timeout" });
+      await sendShutdown("timeout");
       stderr.write("Session timed out — closed on both devices.\n");
       return 0;
     }
     if (outcome.type === "local_signal") {
-      await activeChannel.send({ type: "shutdown", reason: "user" });
+      await sendShutdown("user");
       stderr.write("Disconnected.\n");
       return 0;
     }
@@ -881,8 +1260,12 @@ export async function runCli(
       return 0;
     }
     if (outcome.type === "sshd_exit") {
-      await activeChannel.send({ type: "shutdown", reason: "error" });
+      await sendShutdown("error");
       stderr.write("Error: temporary sshd exited unexpectedly.\n");
+      return 1;
+    }
+    if (outcome.type === "tunnel_closed") {
+      stderr.write(`Lost the tunnel: ${outcome.what} exited.\n`);
       return 1;
     }
 

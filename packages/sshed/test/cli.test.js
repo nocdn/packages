@@ -25,6 +25,14 @@ import {
   getBroadcastAddresses,
   parseBeaconMessage,
 } from "../src/discovery.js";
+import {
+  encodeStreamPreface,
+  generateJoinCode,
+  generateStreamToken,
+  normalizeJoinTarget,
+  parseQuickTunnelHostname,
+  readStreamPreface,
+} from "../src/external.js";
 import { performHandshake } from "../src/protocol.js";
 import {
   buildClientSshConfig,
@@ -80,6 +88,8 @@ test("prints version and help", async () => {
   assert.match(help.stdout, /--yes/);
   assert.match(help.stdout, /--stop/);
   assert.match(help.stdout, /--man/);
+  assert.match(help.stdout, /--external/);
+  assert.match(help.stdout, /--join/);
   assert.match(help.stdout, /Pairing modes:/);
   assert.match(help.stdout, /Using the connection:/);
   assert.match(help.stdout, /AI agent workflow:/);
@@ -91,6 +101,7 @@ test("prints version and help", async () => {
   assert.equal(man.stderr, "");
   assert.match(man.stdout, /SSHED\(1\)/);
   assert.match(man.stdout, /PAIRING MODES/);
+  assert.match(man.stdout, /DIFFERENT NETWORKS/);
   assert.match(man.stdout, /AI AGENT WORKFLOW/);
   assert.match(man.stdout, /HOW IT WORKS/);
   assert.match(man.stdout, /SECURITY MODEL/);
@@ -130,6 +141,87 @@ test("rejects invalid flags and arguments with exit code 2", async () => {
   assert.equal(nonTtyWithoutCode.exitCode, 2);
   assert.match(nonTtyWithoutCode.stderr, /--yes/);
   assert.match(nonTtyWithoutCode.stderr, /--code/);
+  const hostAndJoin = await invoke(["--external", "--join", "calm-river"]);
+  assert.equal(hostAndJoin.exitCode, 2);
+  assert.match(hostAndJoin.stderr, /not both/);
+
+  const joinWithPort = await invoke([
+    "--join",
+    "calm-river",
+    "123456",
+    "--port",
+    "50000",
+  ]);
+  assert.equal(joinWithPort.exitCode, 2);
+  assert.match(joinWithPort.stderr, /--port only applies/);
+
+  const joinWithoutCode = await invoke(["--join", "calm-river"]);
+  assert.equal(joinWithoutCode.exitCode, 2);
+  assert.match(joinWithoutCode.stderr, /--join needs the code/);
+
+  const badJoinTarget = await invoke(["--join", "bad host!", "123456"]);
+  assert.equal(badJoinTarget.exitCode, 2);
+  assert.match(badJoinTarget.stderr, /Invalid tunnel address/);
+
+  const stopExternal = await invoke(["--stop", "--external"]);
+  assert.equal(stopExternal.exitCode, 2);
+
+  const noCloudflared = await invoke(["--external"], {
+    externalTransport: {
+      findCloudflared: async () => {
+        throw new Error("needs cloudflared");
+      },
+    },
+  });
+  assert.equal(noCloudflared.exitCode, 1);
+  assert.match(noCloudflared.stderr, /needs cloudflared/);
+});
+
+test("external helpers normalize join targets, parse tunnel URLs, and read stream prefaces", async () => {
+  const words = "calm-river-blue-sky.trycloudflare.com";
+  assert.equal(normalizeJoinTarget(`https://${words.toUpperCase()}/`), words);
+  assert.equal(normalizeJoinTarget("calm-river-blue-sky"), words);
+  assert.equal(normalizeJoinTarget(` ${words} `), words);
+  assert.equal(normalizeJoinTarget("sshed.example.com"), "sshed.example.com");
+  assert.throws(() => normalizeJoinTarget("bad host"));
+  assert.throws(() => normalizeJoinTarget("-bad.example.com"));
+  assert.throws(() => normalizeJoinTarget("https://"));
+
+  assert.equal(parseQuickTunnelHostname(`INF |  https://${words}  |`), words);
+  assert.equal(
+    parseQuickTunnelHostname("https://x.trycloudflare.com.evil.example"),
+    null,
+  );
+  assert.match(generateJoinCode(), /^\d{6}$/);
+
+  // SSH's first bytes often share a chunk with the preface; they must stay
+  // on the stream and must not leak into the stream id.
+  const token = generateStreamToken();
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const accepted = new Promise((resolve) =>
+      server.once("connection", resolve),
+    );
+    const client = net.connect(server.address().port, "127.0.0.1");
+    client.write(
+      Buffer.concat([encodeStreamPreface(token), Buffer.from("SSH-2.0-x")]),
+    );
+    const socket = await accepted;
+    const preface = await readStreamPreface(socket);
+    assert.equal(preface.magicOk, true);
+    assert.equal(preface.token.toString("hex"), token);
+    assert.deepEqual(preface.id, Buffer.alloc(16));
+    const rest = await new Promise((resolve) => {
+      socket.once("data", resolve);
+      socket.resume();
+    });
+    assert.equal(rest.toString(), "SSH-2.0-x");
+    client.destroy();
+    socket.destroy();
+  } finally {
+    server.close();
+  }
 });
 
 test("refuses to overwrite an unmanaged existing --config without --force", async () => {

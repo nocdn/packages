@@ -13,7 +13,7 @@ own npm package with its own version, and every one runs with `npx` or `bunx`.
 | [@nocdn/pastepatch](packages/pastepatch)       | `npx @nocdn/pastepatch`    | Code with ChatGPT via clipboard tool plans or a remote MCP server                     |
 | [@nocdn/quick-repo](packages/quick-repo)       | `npx @nocdn/quick-repo`    | Quickly create a new GitHub repository                                                |
 | [@nocdn/record](packages/record)               | `npx @nocdn/record`        | Record the Mac screen, system audio, and microphone from the command line             |
-| [@nocdn/sshed](packages/sshed)                 | `npx @nocdn/sshed`         | Open a temporary peer-to-peer SSH connection between two devices on your LAN          |
+| [@nocdn/sshed](packages/sshed)                 | `npx @nocdn/sshed`         | Open a temporary SSH connection between two devices, on your LAN or across networks   |
 
 ## Layout
 

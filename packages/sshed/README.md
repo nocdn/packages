@@ -1,7 +1,7 @@
 # @nocdn/sshed
 
-Open a temporary peer-to-peer SSH connection between two devices on your local
-network.
+Open a temporary peer-to-peer SSH connection between two devices, on your local
+network or across networks through a Cloudflare quick tunnel.
 
 ## Install and run
 
@@ -38,6 +38,33 @@ shared code on both devices:
 ```sh
 npx @nocdn/sshed studio-pair
 ```
+
+### Different networks
+
+When the devices are not on the same network, run this on one of them:
+
+```sh
+npx @nocdn/sshed --external
+```
+
+It opens a free Cloudflare quick tunnel (no account needed), waits until the new
+address is live (about 30 seconds), and prints the line to run on the other
+device:
+
+```text
+Tunnel ready. On the other Mac run:
+  npx @nocdn/sshed@latest --join calm-river-blue-sky.trycloudflare.com 482913
+```
+
+Running that line connects in a few seconds with no prompts, and the SSH
+commands below work the same way. The address is public, so the 6-digit code
+guards it: after 3 wrong codes the tunnel closes. Both devices need
+[`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+(`brew install cloudflared`).
+
+`--join` accepts the full `https://` URL, the hostname, or just the words before
+`.trycloudflare.com`. An AI agent given that line runs it in the background
+with `--timeout 15m` and starts using `ssh` once it connects.
 
 ## Usage
 
@@ -81,10 +108,12 @@ If both devices set a timeout, the shorter remaining duration wins.
 | `[code]`              | Positional shorthand for `--code`                                    |
 | `-c, --code <code>`   | Shared secret code to pair automatically without prompts             |
 | `-y, --yes`           | Auto-accept pairing on this side (pairs with bare interactive peer)  |
+| `-e, --external`      | Open a Cloudflare quick tunnel and print a join command with a code  |
+| `-j, --join <addr>`   | Join a tunnel opened with `--external` (pass its code too)           |
 | `-t, --timeout <dur>` | Auto-close the session on both devices (seconds, or e.g. `5m`, `1h`) |
 | `-n, --name <name>`   | Host alias to advertise to the peer (default: sanitized hostname)    |
 | `--config <path>`     | Temporary SSH config path (default: `~/.cache/sshed/config`)         |
-| `--port <port>`       | UDP discovery port (default: `45821`)                                |
+| `--port <port>`       | UDP discovery port (default: `45821`; LAN only)                      |
 | `--force`             | Overwrite an existing file at `--config`                             |
 | `--no-sleep-prevent`  | Do not run `caffeinate` on macOS while connected                     |
 | `--stop`              | Stop the active session on both devices (or clean up stale files)    |
@@ -104,6 +133,11 @@ If both devices set a timeout, the shorter remaining duration wins.
   shared code in plaintext. Peers authenticate over an X25519 + AES-256-GCM
   control channel (using either a 6-digit verification code or scrypt-hardened
   shared code proof) before `sshd` is even started.
+- **Different networks:** `--external` runs `cloudflared tunnel` for a quick
+  tunnel to a local port, and `--join` connects with `cloudflared access tcp`.
+  Both `sshd` servers listen on `127.0.0.1` only; every SSH connection through
+  the tunnel must start with a random per-session token sent over the encrypted
+  control channel, so nothing reaches `sshd` without passing the code first.
 - **Zero trace on exit:** Pressing `Ctrl+C`, reaching `--timeout`, or losing the
   peer tears down `sshd`, closes any `ControlMaster` socket, and deletes the
   temporary directory and `~/.cache/sshed/config`.
@@ -113,9 +147,11 @@ If both devices set a timeout, the shorter remaining duration wins.
 - Node.js 22.13 or newer.
 - macOS (built-in OpenSSH works out of the box) or Linux with `openssh-server`
   and `openssh-client` installed.
-- Both devices on the same local network without AP/client isolation. On macOS,
-  the first run may prompt once to allow local network access or incoming
-  connections to `sshd` if the firewall is enabled.
+- For LAN pairing, both devices on the same local network without AP/client
+  isolation. On macOS, the first run may prompt once to allow local network
+  access or incoming connections to `sshd` if the firewall is enabled.
+- For `--external` and `--join`, `cloudflared` on both devices
+  (`brew install cloudflared`).
 
 ## Develop
 

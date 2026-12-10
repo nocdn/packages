@@ -9,6 +9,7 @@ const execFileAsync = promisify(execFile);
 
 const state = {
   sshdPid: null,
+  helperPids: [],
   runtimeDir: null,
   configPath: null,
   sessionId: null,
@@ -67,6 +68,11 @@ function isSafeRuntimeDir(dir) {
 async function reap() {
   if (disarmed) {
     return;
+  }
+
+  // cloudflared first, so the tunnel closes before sshd goes away.
+  for (const pid of state.helperPids) {
+    await stopPid(pid);
   }
 
   if (state.sshdPid) {
@@ -135,6 +141,7 @@ function handleLine(line) {
   }
   if (msg.type === "update") {
     if (msg.sshdPid !== undefined) state.sshdPid = msg.sshdPid;
+    if (Array.isArray(msg.helperPids)) state.helperPids = msg.helperPids;
     if (msg.runtimeDir !== undefined) state.runtimeDir = msg.runtimeDir;
     if (msg.configPath !== undefined) state.configPath = msg.configPath;
     if (msg.sessionId !== undefined) state.sessionId = msg.sessionId;

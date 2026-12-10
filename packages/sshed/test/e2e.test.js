@@ -769,3 +769,190 @@ test(
     }
   },
 );
+
+// Stands in for cloudflared: the "tunnel" is a direct TCP hop to the host's
+// control port, which is what `cloudflared access tcp` provides. No network.
+function fakeTunnel() {
+  const hostname = "calm-river-blue-sky.trycloudflare.com";
+  let hostPort = null;
+  return {
+    hostname,
+    transport: {
+      findCloudflared: async () => "/usr/bin/true",
+      startTunnel: async ({ localPort }) => {
+        hostPort = localPort;
+        return { hostname, pid: undefined, stop: async () => {} };
+      },
+      waitForDns: async () => true,
+      startAccess: async ({ hostname: target }) => {
+        assert.equal(target, hostname);
+        return {
+          port: hostPort,
+          pid: undefined,
+          lastError: () => null,
+          stop: async () => {},
+        };
+      },
+    },
+  };
+}
+
+async function waitForJoinLine(read) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const match = /--join (\S+) (\d{6})/.exec(read());
+    if (match) {
+      return { host: match[1], code: match[2] };
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("Tunnel host never printed a join line.");
+}
+
+test(
+  "--external host and --join peer pair through a tunnel, run SSH both ways, and stop together",
+  { skip: !hasSshd },
+  async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "sshed-tunnel-"));
+    const configHost = path.join(tmp, "host.conf");
+    const configJoin = path.join(tmp, "join.conf");
+    const { transport } = fakeTunnel();
+    const abortJoin = new AbortController();
+    let outHost = "";
+    let errHost = "";
+    let outJoin = "";
+    let resolveHost;
+    let resolveJoin;
+    const connHost = new Promise((r) => (resolveHost = r));
+    const connJoin = new Promise((r) => (resolveJoin = r));
+
+    try {
+      const runHost = runCli(
+        [
+          "-e",
+          "--name",
+          "home-mac",
+          "--config",
+          configHost,
+          "--no-sleep-prevent",
+        ],
+        {
+          packageInfo,
+          registerSignals: false,
+          externalTransport: transport,
+          stdout: { isTTY: false, write: (c) => (outHost += c) },
+          stderr: { isTTY: false, write: (c) => (errHost += c) },
+          onConnected: resolveHost,
+        },
+      );
+      const { host, code } = await waitForJoinLine(() => outHost);
+      assert.match(outHost, /npx @nocdn\/sshed@latest --join/);
+
+      const runJoin = runCli(
+        [
+          "--join",
+          `https://${host}/`,
+          code,
+          "--name",
+          "work-mac",
+          "--config",
+          configJoin,
+          "--no-sleep-prevent",
+        ],
+        {
+          packageInfo,
+          registerSignals: false,
+          signal: abortJoin.signal,
+          externalTransport: transport,
+          stdout: { isTTY: false, write: (c) => (outJoin += c) },
+          stderr: { isTTY: false, write: () => {} },
+          onConnected: resolveJoin,
+        },
+      );
+
+      const [infoHost, infoJoin] = await Promise.all([connHost, connJoin]);
+      assert.equal(infoHost.peerName, "work-mac");
+      assert.equal(infoJoin.peerName, "home-mac");
+      assert.match(outJoin, /Connected to home-mac \(via Cloudflare Tunnel\)/);
+
+      const joinToHost = await execFileAsync(
+        sshClientPath,
+        ["-F", configJoin, "peer", 'echo "JOIN_TO_HOST_OK"'],
+        { timeout: 10_000 },
+      );
+      assert.equal(joinToHost.stdout.trim(), "JOIN_TO_HOST_OK");
+
+      const hostToJoin = await execFileAsync(
+        sshClientPath,
+        ["-F", configHost, "work-mac", 'echo "HOST_TO_JOIN_OK"'],
+        { timeout: 10_000 },
+      );
+      assert.equal(hostToJoin.stdout.trim(), "HOST_TO_JOIN_OK");
+
+      abortJoin.abort();
+      const [exitHost, exitJoin] = await Promise.all([runHost, runJoin]);
+      assert.equal(exitHost, 0, `host stderr:\n${errHost}`);
+      assert.equal(exitJoin, 0);
+      assert.match(errHost, /Disconnected by work-mac/);
+      assert.equal(await fileExists(configHost), false);
+      assert.equal(await fileExists(configJoin), false);
+    } finally {
+      abortJoin.abort();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "--external host closes the tunnel after three wrong codes",
+  { skip: !hasSshd },
+  async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "sshed-wrongcode-"));
+    const { transport } = fakeTunnel();
+    let outHost = "";
+    let errHost = "";
+
+    try {
+      const runHost = runCli(
+        ["--external", "--config", path.join(tmp, "host.conf")],
+        {
+          packageInfo,
+          registerSignals: false,
+          externalTransport: transport,
+          stdout: { isTTY: false, write: (c) => (outHost += c) },
+          stderr: { isTTY: false, write: (c) => (errHost += c) },
+        },
+      );
+      const { host, code } = await waitForJoinLine(() => outHost);
+      const wrong = code === "000000" ? "111111" : "000000";
+
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        let errJoin = "";
+        const exitJoin = await runCli(
+          [
+            "--join",
+            host,
+            wrong,
+            "--config",
+            path.join(tmp, `join-${attempt}.conf`),
+          ],
+          {
+            packageInfo,
+            registerSignals: false,
+            externalTransport: transport,
+            stdout: { isTTY: false, write: () => {} },
+            stderr: { isTTY: false, write: (c) => (errJoin += c) },
+          },
+        );
+        assert.equal(exitJoin, 1);
+        assert.match(errJoin, /Wrong code/);
+      }
+
+      assert.equal(await runHost, 1);
+      assert.match(errHost, /wrong code \(1 of 3 attempts\)/);
+      assert.match(errHost, /3 wrong codes\. Closed the tunnel/);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  },
+);
