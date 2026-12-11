@@ -8,7 +8,13 @@ export class CliError extends Error {
   }
 }
 
-const builtInAliases = new Set(["built in", "builtin", "internal"]);
+const builtInAliases = new Set([
+  "built in",
+  "builtin",
+  "internal",
+  "default",
+  "laptop",
+]);
 
 /**
  * Lowercases a device name and reduces it to letters and digits separated by
@@ -30,9 +36,9 @@ export function normalizeName(value) {
  * "ambiguous" (several devices match) or "none" (candidates is every device).
  *
  * Matching runs in tiers and stops at the first tier with a hit: device ID,
- * built-in aliases, the exact name, every query word inside the name (the
- * usual case: "mac", "airpods", "iphone mic"), then the query letters in order
- * anywhere in the name ("mbp", "airpds").
+ * aliases ("built-in", "system default"), the exact name, every query word
+ * inside the name (the usual case: "mac", "airpods", "iphone mic"), then the
+ * query letters in order anywhere in the name ("mbp", "airpds").
  */
 export function matchMicrophones(query, devices) {
   const byId = devices.find((device) => device.id === query);
@@ -45,7 +51,14 @@ export function matchMicrophones(query, devices) {
     return { candidates: devices, reason: "none" };
   }
 
-  if (builtInAliases.has(wanted)) {
+  const alias = wanted.replace(/ (mic|microphone)$/, "");
+  if (alias === "system default") {
+    const systemDefault = devices.find((device) => device.systemDefault);
+    if (systemDefault) {
+      return { device: systemDefault };
+    }
+  }
+  if (builtInAliases.has(alias)) {
     const builtIn =
       devices.find((device) => device.default) ??
       devices.find((device) => device.builtIn);

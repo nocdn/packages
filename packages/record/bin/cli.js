@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
-import { access, mkdir, readFile, unlink } from "node:fs/promises";
-import os from "node:os";
+import { access, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface, emitKeypressEvents } from "node:readline";
@@ -10,6 +9,8 @@ import { promisify } from "node:util";
 
 import { createFinalizeStatus } from "../src/finalize-status.js";
 import { chooseMicrophone, CliError } from "../src/microphones.js";
+import { parseArgs, resolveUserPath } from "../src/options.js";
+import { mediaExtension } from "../src/values.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +31,13 @@ try {
     await runNativeList(["--list-windows"], "No windows were found.");
   } else if (args.command === "cameras") {
     await runNativeList(["--list-cameras"], "No cameras were found.");
+  } else if (args.command === "displays") {
+    await runNativeList(["--list-displays"], "No displays were found.");
+  } else if (args.command === "devices") {
+    process.stdout.write("Microphones:\n");
+    await runNativeList(["--list-mics"], null);
+    process.stdout.write("\nCameras:\n");
+    await runNativeList(["--list-cameras"], null);
   } else {
     await record(args);
   }
@@ -56,7 +64,7 @@ async function record(args) {
 async function runRecording(args) {
   const executable = await nativeExecutable();
   await resolveMicrophone(args, executable);
-  const outputPath = resolveOutputPath(args);
+  const outputPath = await resolveOutputPath(args);
   await prepareOutputPath(outputPath);
   const nativeArgs = nativeRecordingArgs(args, outputPath);
   const stagesMP3 =
@@ -290,9 +298,7 @@ async function runRecording(args) {
  * matching partial and fuzzy names and asking which one when several match.
  */
 async function resolveMicrophone(args, executable) {
-  const usesMicrophone =
-    args.microphone && !args.onlySystemAudio && !args.onlyCamera;
-  if (!args.microphoneName || !usesMicrophone) {
+  if (!args.microphoneName || !args.microphone) {
     return;
   }
 
@@ -436,6 +442,10 @@ function formatAudioMeter(label, decibels, labelWidth, width = 24) {
   return `${`${label}:`.padEnd(labelWidth)} [${meter}] ${String(Math.round(level)).padStart(3)} dB`;
 }
 
+/**
+ * Prints one of the native helper's lists. An empty list exits with code 1 and
+ * fails with emptyMessage, or is fine when emptyMessage is null.
+ */
 async function runNativeList(nativeArgs, emptyMessage) {
   assertMacOS();
 
@@ -453,7 +463,7 @@ async function runNativeList(nativeArgs, emptyMessage) {
       output.close();
       if (signal) {
         reject(new Error(`List stopped by ${signal}.`));
-      } else if (code === 0) {
+      } else if (code === 0 || emptyMessage === null) {
         resolve();
       } else {
         reject(new Error(emptyMessage));
@@ -488,434 +498,27 @@ async function reportPermissions() {
   });
 }
 
-function parseArgs(argv, info) {
-  const args = {
-    command: null,
-    help: false,
-    version: false,
-    output: null,
-    microphone: true,
-    microphoneName: null,
-    systemAudio: true,
-    cursor: true,
-    display: 1,
-    fps: 60,
-    format: "mp4",
-    onlyMic: false,
-    onlySystemAudio: false,
-    onlyAudio: false,
-    separateAudioTracks: false,
-    onlyCamera: false,
-    camera: false,
-    cameraName: null,
-    cameraSize: null,
-    cameraPosition: null,
-    windowName: null,
-    region: null,
-    forSeconds: null,
-    inSeconds: null,
-    hevc: false,
-    codec: null,
-    quality: null,
-    scale: null,
-    videoBitrate: null,
-    audioBitrate: null,
-    here: false,
-    location: null,
-  };
-  let micOptionIndex = -1;
-  let noMicOptionIndex = -1;
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-
-    if (arg === "permissions" && args.command === null) {
-      args.command = "permissions";
-      continue;
-    }
-
-    if ((arg === "mics" || arg === "microphones") && args.command === null) {
-      args.command = "mics";
-      continue;
-    }
-
-    if (
-      (arg === "windows" || arg === "--list-windows") &&
-      args.command === null
-    ) {
-      args.command = "windows";
-      continue;
-    }
-
-    if (
-      (arg === "cameras" || arg === "--list-cameras") &&
-      args.command === null
-    ) {
-      args.command = "cameras";
-      continue;
-    }
-
-    if (arg === "--list-mics") {
-      args.command = "mics";
-      continue;
-    }
-
-    if (arg === "-h" || arg === "--help") {
-      args.help = true;
-      continue;
-    }
-
-    if (arg === "-v" || arg === "--version") {
-      args.version = true;
-      continue;
-    }
-
-    if (arg === "--output" || arg === "-o") {
-      args.output = requiredValue(argv, ++index, arg);
-      continue;
-    }
-
-    if (arg === "--here") {
-      args.here = true;
-      continue;
-    }
-
-    if (arg === "--location") {
-      args.location = requiredValue(argv, ++index, arg);
-      continue;
-    }
-
-    if (
-      arg === "--only-mic" ||
-      arg === "--mic-only" ||
-      arg === "--microphone"
-    ) {
-      args.onlyMic = true;
-      args.microphone = true;
-      args.systemAudio = false;
-      continue;
-    }
-
-    if (
-      arg === "--only-system-audio" ||
-      arg === "--system-audio-only" ||
-      arg === "--internal" ||
-      arg === "--internal-only"
-    ) {
-      args.onlySystemAudio = true;
-      args.microphone = false;
-      args.systemAudio = true;
-      continue;
-    }
-
-    if (arg === "--only-audio" || arg === "--audio-only" || arg === "--both") {
-      args.onlyAudio = true;
-      args.microphone = true;
-      args.systemAudio = true;
-      continue;
-    }
-
-    if (arg === "--separate-audio-tracks") {
-      args.separateAudioTracks = true;
-      continue;
-    }
-
-    if (arg === "--only-camera" || arg === "--camera-only") {
-      args.onlyCamera = true;
-      args.camera = true;
-      args.microphone = false;
-      args.systemAudio = false;
-      continue;
-    }
-
-    if (arg === "--camera") {
-      args.camera = true;
-      const next = argv[index + 1];
-      if (next && !next.startsWith("-")) {
-        args.cameraName = next;
-        index += 1;
-      }
-      continue;
-    }
-
-    if (arg === "--camera-size") {
-      args.cameraSize = unitInterval(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--camera-position") {
-      args.cameraPosition = requiredValue(argv, ++index, arg).toLowerCase();
-      if (
-        !["bottom-right", "bottom-left", "top-right", "top-left"].includes(
-          args.cameraPosition,
-        )
-      ) {
-        throw new Error(
-          'The camera position must be "bottom-right", "bottom-left", "top-right", or "top-left".',
-        );
-      }
-      continue;
-    }
-
-    if (arg === "--window" || arg === "--app") {
-      args.windowName = requiredValue(argv, ++index, arg);
-      continue;
-    }
-
-    if (arg === "--region") {
-      const next = argv[index + 1];
-      if (next && !next.startsWith("-")) {
-        args.region = parseRegion(next, arg);
-        index += 1;
-      } else {
-        args.region = "interactive";
-      }
-      continue;
-    }
-
-    if (arg === "--for" || arg === "--duration") {
-      args.forSeconds = parseDuration(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--in" || arg === "--delay") {
-      args.inSeconds = parseDuration(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--hevc") {
-      args.hevc = true;
-      args.codec = args.codec ?? "hevc";
-      continue;
-    }
-
-    if (arg === "--codec") {
-      args.codec = requiredValue(argv, ++index, arg).toLowerCase();
-      if (args.codec !== "h264" && args.codec !== "hevc") {
-        throw new Error('The codec must be "h264" or "hevc".');
-      }
-      args.hevc = args.codec === "hevc";
-      continue;
-    }
-
-    if (arg === "--quality") {
-      args.quality = requiredValue(argv, ++index, arg).toLowerCase();
-      if (args.quality !== "low" && args.quality !== "high") {
-        throw new Error('The quality must be "low" or "high".');
-      }
-      continue;
-    }
-
-    if (arg === "--scale") {
-      args.scale = parseScale(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--video-bitrate") {
-      args.videoBitrate = parseBitrate(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--audio-bitrate") {
-      args.audioBitrate = parseBitrate(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--no-mic") {
-      args.microphone = false;
-      noMicOptionIndex = index;
-      continue;
-    }
-
-    if (arg === "--no-system-audio") {
-      args.systemAudio = false;
-      continue;
-    }
-
-    if (arg === "--no-cursor") {
-      args.cursor = false;
-      continue;
-    }
-
-    if (arg === "--display") {
-      args.display = positiveInteger(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--mic") {
-      const flagIndex = index;
-      args.microphoneName = requiredValue(argv, ++index, arg);
-      args.microphone = true;
-      micOptionIndex = flagIndex;
-      continue;
-    }
-
-    if (arg === "--fps") {
-      args.fps = positiveNumber(requiredValue(argv, ++index, arg), arg);
-      continue;
-    }
-
-    if (arg === "--format") {
-      args.format = requiredValue(argv, ++index, arg).toLowerCase();
-      if (args.format !== "mp4" && args.format !== "mov") {
-        throw new Error('The format must be "mp4" or "mov".');
-      }
-      continue;
-    }
-
-    if (arg.startsWith("-")) {
-      throw new Error(
-        `Unknown option "${arg}". Run ${info.name} --help for usage.`,
-      );
-    }
-
-    throw new Error(
-      `Unexpected argument "${arg}". Run ${info.name} --help for usage.`,
-    );
+async function resolveOutputPath({ output, fileName, directory, extension }) {
+  if (output !== null && fileName === null && !(await isDirectory(output))) {
+    return path.extname(output) ? output : `${output}${extension}`;
   }
-
-  if (args.help && args.version) {
-    throw new Error("Choose either --help or --version.");
-  }
-
-  if (args.command && (args.help || args.version)) {
-    throw new Error(
-      `The ${args.command} command cannot be combined with a flag.`,
-    );
-  }
-
-  if (
-    args.onlySystemAudio &&
-    args.microphoneName &&
-    micOptionIndex > noMicOptionIndex &&
-    args.systemAudio
-  ) {
-    args.onlySystemAudio = false;
-    args.onlyAudio = true;
-    args.microphone = true;
-    args.systemAudio = true;
-  }
-
-  const onlyModes = [
-    args.onlyMic,
-    args.onlySystemAudio,
-    args.onlyAudio,
-    args.onlyCamera,
-  ].filter(Boolean);
-  if (onlyModes.length > 1) {
-    throw new Error(
-      "Choose only one of --only-mic, --only-system-audio, --only-audio, or --only-camera.",
-    );
-  }
-
-  if (args.onlyMic && !args.microphone) {
-    throw new Error("The --only-mic option cannot be combined with --no-mic.");
-  }
-
-  if (args.onlySystemAudio && !args.systemAudio) {
-    throw new Error(
-      "The --only-system-audio option cannot be combined with --no-system-audio.",
-    );
-  }
-
-  if (args.onlyAudio && (!args.microphone || !args.systemAudio)) {
-    throw new Error(
-      "The --only-audio option cannot be combined with --no-mic or --no-system-audio.",
-    );
-  }
-
-  if (args.separateAudioTracks && args.onlyCamera) {
-    throw new Error(
-      "The --separate-audio-tracks option cannot be combined with --only-camera.",
-    );
-  }
-
-  if (args.separateAudioTracks && (!args.microphone || !args.systemAudio)) {
-    throw new Error(
-      "The --separate-audio-tracks option requires both microphone and system audio.",
-    );
-  }
-
-  if (args.separateAudioTracks && args.output) {
-    const extension = path.extname(args.output).toLowerCase();
-    const allowed = args.onlyAudio
-      ? [".mov", ".mp4", ".m4a"]
-      : [".mov", ".mp4"];
-    if (extension && !allowed.includes(extension)) {
-      throw new Error(
-        `The --separate-audio-tracks output must use ${allowed.join(", ")}, or have no extension.`,
-      );
-    }
-  }
-
-  if ((args.onlyMic || args.onlySystemAudio || args.onlyAudio) && args.camera) {
-    throw new Error("Audio-only recording cannot be combined with --camera.");
-  }
-
-  if (args.windowName && args.region) {
-    throw new Error("Choose either --window or --region.");
-  }
-
-  if (
-    (args.onlyMic ||
-      args.onlySystemAudio ||
-      args.onlyAudio ||
-      args.onlyCamera) &&
-    (args.windowName || args.region)
-  ) {
-    throw new Error(
-      "Window and region capture cannot be combined with an audio-only or camera-only recording.",
-    );
-  }
-
-  if (args.codec === "h264") {
-    args.hevc = false;
-  }
-
-  const destinations = [
-    args.output !== null,
-    args.here,
-    args.location !== null,
-  ].filter(Boolean);
-  if (destinations.length > 1) {
-    throw new Error("Choose only one of --output, --location, or --here.");
-  }
-
-  return args;
+  // -o naming a directory saves into it, as cp and mv would.
+  const name = fileName ?? timestampFilename();
+  return resolveUserPath(
+    mediaExtension(name) ? name : `${name}${extension}`,
+    output ?? directory,
+  );
 }
 
-function resolveOutputPath(args) {
-  const audioOnly = args.onlyMic || args.onlySystemAudio || args.onlyAudio;
-  const extension =
-    args.onlyAudio && args.separateAudioTracks
-      ? ".mov"
-      : audioOnly
-        ? ".mp3"
-        : `.${args.format}`;
-  const defaultDirectory = args.here
-    ? process.cwd()
-    : args.location
-      ? resolveUserPath(args.location)
-      : path.join(os.homedir(), "Downloads");
-  const requestedPath = args.output
-    ? resolveUserPath(args.output)
-    : path.join(defaultDirectory, `${timestampFilename()}${extension}`);
-
-  if (path.extname(requestedPath)) {
-    return requestedPath;
+async function isDirectory(target) {
+  if (target.endsWith("/")) {
+    return true;
   }
-
-  return `${requestedPath}${extension}`;
-}
-
-function resolveUserPath(value) {
-  if (value === "~") {
-    return os.homedir();
+  try {
+    return (await stat(target)).isDirectory();
+  } catch {
+    return false;
   }
-  if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path.join(os.homedir(), value.slice(2));
-  }
-  return path.resolve(value);
 }
 
 async function removeIfExists(filePath) {
@@ -969,119 +572,6 @@ function assertMacOS() {
   }
 }
 
-function requiredValue(argv, index, flag) {
-  const value = argv[index];
-  if (!value || value.startsWith("-")) {
-    throw new Error(`Option ${flag} requires a value.`);
-  }
-  return value;
-}
-
-function positiveInteger(value, flag) {
-  const number = Number(value);
-  if (!Number.isInteger(number) || number < 1) {
-    throw new Error(`Option ${flag} must be a positive integer.`);
-  }
-  return number;
-}
-
-function positiveNumber(value, flag) {
-  const number = Number(value);
-  if (!Number.isFinite(number) || number <= 0 || number > 120) {
-    throw new Error(
-      `Option ${flag} must be greater than 0 and no more than 120.`,
-    );
-  }
-  return number;
-}
-
-function unitInterval(value, flag) {
-  const number = Number(value);
-  if (!Number.isFinite(number) || number <= 0 || number > 1) {
-    throw new Error(
-      `Option ${flag} must be greater than 0 and no more than 1.`,
-    );
-  }
-  return number;
-}
-
-function parseScale(value, flag) {
-  const number = Number(value);
-  if (!Number.isFinite(number) || number <= 0) {
-    throw new Error(`Option ${flag} must be greater than 0.`);
-  }
-  if (number > 1 && number <= 100) {
-    return number / 100;
-  }
-  if (number > 1) {
-    throw new Error(
-      `Option ${flag} must be between 0 and 1, or a percent up to 100.`,
-    );
-  }
-  return number;
-}
-
-function parseDuration(value, flag) {
-  const raw = String(value).trim().toLowerCase();
-  if (/^\d+(\.\d+)?$/.test(raw)) {
-    const seconds = Number(raw);
-    if (seconds <= 0) {
-      throw new Error(`Option ${flag} must be greater than 0.`);
-    }
-    return seconds;
-  }
-
-  const match = raw.match(
-    /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/,
-  );
-  if (!match || (!match[1] && !match[2] && !match[3])) {
-    throw new Error(`Option ${flag} must look like 30, 30s, 1m, or 1m30s.`);
-  }
-
-  const seconds =
-    Number(match[1] || 0) * 3600 +
-    Number(match[2] || 0) * 60 +
-    Number(match[3] || 0);
-  if (seconds <= 0) {
-    throw new Error(`Option ${flag} must be greater than 0.`);
-  }
-  return seconds;
-}
-
-function parseRegion(value, flag) {
-  const parts = String(value)
-    .split(",")
-    .map((part) => Number(part.trim()));
-  if (parts.length !== 4 || parts.some((part) => !Number.isFinite(part))) {
-    throw new Error(`Option ${flag} must look like x,y,w,h in display points.`);
-  }
-  const [x, y, width, height] = parts;
-  if (width <= 0 || height <= 0) {
-    throw new Error(`Option ${flag} width and height must be greater than 0.`);
-  }
-  return { x, y, width, height };
-}
-
-function parseBitrate(value, flag) {
-  const raw = String(value).trim().toLowerCase();
-  let multiplier = 1;
-  let numberPart = raw;
-  if (raw.endsWith("mbps") || raw.endsWith("m")) {
-    multiplier = 1_000_000;
-    numberPart = raw.replace(/mbps$|m$/, "");
-  } else if (raw.endsWith("kbps") || raw.endsWith("k")) {
-    multiplier = 1_000;
-    numberPart = raw.replace(/kbps$|k$/, "");
-  }
-  const number = Number(numberPart);
-  if (!Number.isFinite(number) || number <= 0) {
-    throw new Error(
-      `Option ${flag} must be a bitrate such as 8m, 8000k, or 8000000.`,
-    );
-  }
-  return Math.round(number * multiplier);
-}
-
 function nativeRecordingArgs(args, outputPath) {
   const nativeArgs = ["--output", outputPath];
 
@@ -1130,6 +620,10 @@ function nativeRecordingArgs(args, outputPath) {
       "--format",
       args.format,
     );
+    // The helper turns the microphone on for a camera movie when it is named.
+    if (args.microphone) {
+      nativeArgs.push("--mic", args.microphoneName);
+    }
     appendCameraArgs(nativeArgs, args);
     appendQualityArgs(nativeArgs, args);
     return nativeArgs;
@@ -1244,7 +738,7 @@ function recordingSources(args) {
     return ["microphone", "system audio"];
   }
   if (args.onlyCamera) {
-    return ["camera"];
+    return args.microphone ? ["microphone", "camera"] : ["camera"];
   }
 
   const sources = [];
@@ -1283,68 +777,88 @@ function helpText(info) {
   return `${command} ${info.version}
 ${description ? `\n${description}\n` : ""}
 Usage:
-  ${command} [options]
-  ${command} --only-mic
-  ${command} --internal
-  ${command} --both
-  ${command} --internal --mic <name>
-  ${command} --only-audio --separate-audio-tracks
-  ${command} --only-camera
-  ${command} mics | windows | cameras
+  ${command} [what] [output] [options]
+  ${command} mics | cameras | displays | windows | devices
   ${command} permissions
 
+With nothing else, records the main display, internal audio, and the built-in mic.
+
 Examples:
-  ${command}
-  ${command} --window Safari
-  ${command} --region
+  ${command}                              Screen, internal audio, and mic
+  ${command} --internal                   Only internal audio
+  ${command} --only-mic                   Only the microphone
+  ${command} --both                       Internal audio and mic, no video
+  ${command} --internal --mic airpods     Internal audio and that mic, no video
+  ${command} --screen --internal          Screen with internal audio, no mic
+  ${command} --window Safari --only-mic   One window with just the mic
+  ${command} --video-only                 Screen without sound
+  ${command} --camera-only --mic          Camera with sound
+  ${command} --region --for 30s --in 3
   ${command} --region 120,80,1280,720
-  ${command} --for 30s --in 3
-  ${command} --only-mic
-  ${command} --internal
-  ${command} --both
-  ${command} --internal --mic airpods
-  ${command} --separate-audio-tracks
-  ${command} --camera --hevc --quality high
+  ${command} talk.mp3                     Only sound, saved as talk.mp3
+  ${command} mic 30s                      Words work without dashes too
+  ${command} --only-audio --separate-audio-tracks
   ${command} --codec hevc --video-bitrate 12m --audio-bitrate 192k --scale 0.75
 
-Options:
-  -h, --help                       Show this help text.
-  -v, --version                    Show the package version.
-  -o, --output <path>              Save to this exact path instead of the default location.
-      --location <dir>             Save into this directory with a timestamped name.
-      --here                       Save into the current directory (same as --location .).
-      --only-mic, --mic-only, --microphone
-                                   Record only the microphone as MP3.
-      --only-system-audio, --system-audio-only, --internal, --internal-only
-                                   Record only system/application audio as MP3.
-                                   Add --mic <name> to also include the mic, same as --only-audio.
+Sound:
+  Naming sounds records only those. Name part of the picture too to record both.
+      --only-mic [name]            Record only the microphone as MP3.
+                                   Also --mic-only, --microphone.
+      --internal                   Record only system/application audio as MP3.
+                                   Also --internal-only, --system-audio, --only-system-audio.
       --both                       Record internal audio and the built-in Mac mic as one MP3.
-      --only-audio, --audio-only   Same as --both: system audio and microphone as MP3, no video.
-      --separate-audio-tracks      Store system audio and microphone as separate editable tracks.
-      --only-camera, --camera-only Record only the camera.
-      --no-mic                     Disable microphone capture.
-      --mic <name>                 Select a microphone (default: built-in Mac mic). Part of the
+      --only-audio, --audio-only   Record sound without video: both sources, or just the one
+                                   you name, such as --audio-only --internal.
+      --mic [name]                 Choose a microphone (default: built-in Mac mic). Part of the
                                    name works, such as mac or airpods; if several match,
-                                   you choose one by number.
-      --list-mics                  List microphones that --mic can select.
-      --no-system-audio            Disable system/application audio.
+                                   you choose one by number. Without a name, same as --only-mic.
+      --no-mic                     Leave out the microphone.
+      --no-system-audio            Leave out system/application audio. Also --no-internal.
+      --no-audio                   Leave out all sound. Also --mute, --silent.
+      --separate-audio-tracks      Store system audio and microphone as separate editable tracks.
+                                   Also --separate-audio, --split-audio.
+
+Picture:
+      --screen [number]            Record the screen along with the sounds you name.
+      --video-only                 Record the screen without sound. Also --screen-only.
+      --no-video                   Same as --audio-only. Also --no-screen.
+      --display <number>           Choose a display (default: 1). See the displays command.
       --window, --app <name>       Capture a window by app or title instead of the display.
       --region [x,y,w,h]           Capture a rectangle; omit the value to click-drag one.
       --camera [name]              Overlay a face cam in the recording.
+      --only-camera, --camera-only Record only the camera, silent unless you add --mic.
       --camera-size <0-1>          Face-cam width as a fraction of the video (default: 0.22).
       --camera-position <pos>      bottom-right, bottom-left, top-right, or top-left.
-      --for, --duration <duration> Stop and save after this long, for example 30s or 1m30s.
-      --in, --delay <duration>     Wait this long before recording starts.
-      --hevc                       Encode video with HEVC instead of H.264.
-      --codec <h264|hevc>          Video codec (default: h264).
+      --no-cursor                  Hide the mouse cursor. Also --hide-cursor.
+
+Timing:
+  -t, --for, --duration <length>   Stop and save after this long: 30s, 1m30s, 5 minutes, 1:30.
+      --in, --delay <length>       Wait this long before recording starts. Also --countdown.
+
+Saving:
+  -o, --output <path>              Save to this path, or into it if it is a directory.
+      --name <name>                Name the file instead of using a timestamp.
+      --location, --dir <dir>      Save into this directory.
+      --here                       Save into the current directory (same as --location .).
+  -f, --format <format>            mp4 or mov for video (default: mp4); mp3, m4a, wav, aiff, or
+                                   caf for audio only (default: mp3). Also --mov, --mp3, ...
       --quality <low|high>         Simple quality preset; fine flags below override it.
+      --hevc, --h265               Encode video with HEVC instead of H.264.
+      --codec <h264|hevc>          Video codec (default: h264).
       --scale <n>                  Scale video (0-1, or a percent such as 50).
+      --fps <number>               Capture frame rate (default: 60).
       --video-bitrate <rate>       Video bitrate, for example 8m or 8000k.
       --audio-bitrate <rate>       Audio bitrate, for example 192k.
-      --display <number>           Capture display number (default: 1).
-      --fps <number>               Capture frame rate (default: 60).
-      --format <mp4|mov>           Video container (default: mp4). Mixed audio-only default is MP3.
-      --no-cursor                  Hide the mouse cursor.
+
+Other:
+      --list-mics                  List microphones, same as the mics command. Likewise
+                                   --list-cameras, --list-displays, --list-windows.
+  -h, --help                       Show this help text.
+  -v, --version                    Show the package version.
+
+Short flags: -a --audio-only, -i --internal, -m --mic, -c --camera, -w --window.
+Spelling is forgiving: --audio-only, --audioOnly, --only-audio, and --just-audio are one option,
+every --no-x also works as --without-x, and values can follow a space or =.
 
 Recordings save to ~/Downloads with a timestamped name unless --output, --location, or --here is given.
 MP3 files are encoded during capture, so saving only flushes the last moment of audio.

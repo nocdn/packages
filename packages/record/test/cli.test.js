@@ -15,9 +15,13 @@ const packageInfo = JSON.parse(
   await readFile(new URL("../package.json", import.meta.url), "utf8"),
 );
 
+// A wrongly accepted command line must fail here, never start a real recording.
+const noHelper = path.join(os.tmpdir(), "record-no-native-helper");
+
 function run(...args) {
   return spawnSync(process.execPath, [cliPath, ...args], {
     encoding: "utf8",
+    env: { ...process.env, RECORD_NATIVE: noHelper },
   });
 }
 
@@ -66,6 +70,9 @@ test("help is generated from package metadata and lists recorder options", () =>
   assert.match(result.stdout, /--delay/);
   assert.match(result.stdout, /--app/);
   assert.match(result.stdout, /Downloads/);
+  assert.match(result.stdout, /--screen --internal/);
+  assert.match(result.stdout, /--video-only/);
+  assert.match(result.stdout, /--list-displays/);
   assert.match(result.stdout, /Enter/);
 });
 
@@ -116,31 +123,19 @@ test("only-mic cannot be combined with no-mic", () => {
   );
 });
 
-test("internal is an alias for only-system-audio", () => {
+test("contradicting sources fail with the flags that were typed", () => {
   assert.match(
     run("--internal", "--no-system-audio").stderr,
-    /--only-system-audio option cannot be combined with --no-system-audio/,
+    /--internal option cannot be combined with --no-system-audio/,
   );
   assert.match(
     run("--internal-only", "--only-mic").stderr,
-    /Choose only one of/,
+    /Choose only one of --internal-only, --only-mic\. .*use --both/,
   );
   assert.match(
     run("--system-audio-only", "--only-camera").stderr,
     /Choose only one of/,
   );
-});
-
-test("audio-only combines system and microphone audio", () => {
-  assert.match(
-    run("--only-audio", "--no-mic").stderr,
-    /--only-audio option cannot be combined/,
-  );
-  assert.match(
-    run("--audio-only", "--no-system-audio").stderr,
-    /--only-audio option cannot be combined/,
-  );
-  assert.match(run("--only-audio", "--only-mic").stderr, /Choose only one of/);
   assert.match(
     run("--only-audio", "--camera").stderr,
     /cannot be combined with --camera/,
@@ -250,17 +245,13 @@ process.stdout.write(JSON.stringify({ event: "saved", path: output }) + "\\n");
   assert.match(microphoneAndScreen.stdout, /Recording \[microphone, screen\]/);
 });
 
-test("only one output destination is allowed", () => {
+test("destinations that disagree are refused", () => {
   assert.match(
-    run("--here", "-o", "out.mp4").stderr,
+    run("--here", "-o", "/elsewhere/out.mp4").stderr,
     /Choose only one of --output, --location, or --here/,
   );
   assert.match(
     run("--location", os.tmpdir(), "--here").stderr,
-    /Choose only one of --output, --location, or --here/,
-  );
-  assert.match(
-    run("--location", os.tmpdir(), "-o", "out.mp4").stderr,
     /Choose only one of --output, --location, or --here/,
   );
 });
@@ -368,8 +359,85 @@ console.log(JSON.stringify({ event: "saved", path }));
       env: { ...process.env, RECORD_NATIVE: helper },
       timeout: 10_000,
     });
-  return { calls, run: runWith };
+  return { calls, directory, helper, run: runWith };
 }
+
+test(
+  "--audio-only narrows to the source named with it",
+  macOSOnly,
+  async (t) => {
+    const helper = await writeLoggingHelper(t);
+    for (const source of ["--internal", "--internal-only"]) {
+      const result = helper.run("--audio-only", source);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /Recording \[system audio\]/);
+      assert.match(result.stdout, /Saved: .*\.mp3/);
+    }
+    const mic = helper.run("--audio-only", "--only-mic");
+    assert.match(mic.stdout, /Recording \[microphone\]/);
+
+    const calls = await helper.calls();
+    assert.deepEqual(
+      calls.map((args) => args.filter((arg) => arg.startsWith("--only-"))),
+      [["--only-system-audio"], ["--only-system-audio"], ["--only-mic"]],
+    );
+  },
+);
+
+test("--screen --internal leaves out the mic", macOSOnly, async (t) => {
+  const helper = await writeLoggingHelper(t);
+  const result = helper.run("--screen", "--internal");
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Recording \[system audio, screen\]/);
+  const [recording] = await helper.calls();
+  assert.ok(recording.includes("--no-mic"));
+  assert.ok(!recording.includes("--only-system-audio"));
+});
+
+test(
+  "--only-camera --mic names the microphone for the helper",
+  macOSOnly,
+  async (t) => {
+    const helper = await writeLoggingHelper(t);
+    const result = helper.run("--only-camera", "--mic");
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Recording \[microphone, camera\]/);
+    const [, recording] = await helper.calls();
+    assert.ok(recording.includes("--only-camera"));
+    assert.equal(
+      recording[recording.indexOf("--mic") + 1],
+      "BuiltInMicrophoneDevice",
+    );
+  },
+);
+
+test(
+  "-o saves into a directory and --name names the file",
+  macOSOnly,
+  async (t) => {
+    const helper = await writeLoggingHelper(t);
+    const record = (...args) =>
+      spawnSync(process.execPath, [cliPath, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, RECORD_NATIVE: helper.helper },
+      }).stdout.match(/Saved: (.*)/)?.[1];
+
+    const { directory } = helper;
+    const saved = record("-o", directory);
+    assert.equal(path.dirname(saved), directory);
+    assert.match(path.basename(saved), /^recording-.*\.mp4$/);
+    assert.equal(
+      record("--dir", directory, "--name", "v1.2 standup", "--internal"),
+      path.join(directory, "v1.2 standup.mp3"),
+    );
+    assert.equal(
+      record("--dir", directory, "-o", "talk.mp3"),
+      path.join(directory, "talk.mp3"),
+    );
+  },
+);
 
 test(
   "--both records internal audio and the built-in mic",

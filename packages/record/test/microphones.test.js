@@ -197,3 +197,14 @@ test("no match shows every device in the picker", async () => {
     /^No microphone matches "zoom"\. Choose one:\n {2}\[1\] MacBook Air Microphone \(built-in\)\n/,
   );
 });
+
+test("names for the default devices find them", () => {
+  const usb = { name: "USB Mic", id: "usb-1", systemDefault: true };
+  const connected = [macBook, usb];
+  for (const query of ["default", "internal mic", "Built-in Microphone"]) {
+    assert.deepEqual(matchMicrophones(query, connected), { device: macBook });
+  }
+  assert.deepEqual(matchMicrophones("system default", connected), {
+    device: usb,
+  });
+});

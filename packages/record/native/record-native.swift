@@ -40,6 +40,7 @@ struct NativeOptions {
     var listMics = false
     var listWindows = false
     var listCameras = false
+    var listDisplays = false
     var permissions = false
     var json = false
 
@@ -56,6 +57,8 @@ struct NativeOptions {
                 listWindows = true
             case "--list-cameras":
                 listCameras = true
+            case "--list-displays":
+                listDisplays = true
             case "--json":
                 json = true
             case "--output":
@@ -261,6 +264,9 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         if options.listCameras {
             return listCameras()
         }
+        if options.listDisplays {
+            return await listDisplays()
+        }
 
         let activity = beginUnthrottledActivity()
         defer { ProcessInfo.processInfo.endActivity(activity) }
@@ -440,6 +446,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
     }
 
     private func startCameraRecording() async throws {
+        try await ensureMicrophonePermission()
         try await ensureCameraPermission()
 
         let device = try resolveCameraDevice()
@@ -454,12 +461,20 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
         session.addInput(input)
 
         if options.microphone {
-            if let microphone = try? resolveMicrophoneDevice(),
-               let audioInput = try? AVCaptureDeviceInput(device: microphone),
-               session.canAddInput(audioInput) {
-                session.addInput(audioInput)
-                selectedMicrophoneName = microphone.localizedName
+            let microphone = try resolveMicrophoneDevice()
+            let audioInput = try AVCaptureDeviceInput(device: microphone)
+            guard session.canAddInput(audioInput) else {
+                throw RecorderError.message("Could not use the selected microphone.")
             }
+            session.addInput(audioInput)
+            selectedMicrophoneName = microphone.localizedName
+
+            let levelOutput = AVCaptureAudioDataOutput()
+            levelOutput.setSampleBufferDelegate(self, queue: sampleQueue)
+            guard session.canAddOutput(levelOutput) else {
+                throw RecorderError.message("Could not monitor the microphone audio level.")
+            }
+            session.addOutput(levelOutput)
         }
 
         let fileOutput = AVCaptureMovieFileOutput()
@@ -1388,6 +1403,30 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCS
                 let app = window.owningApplication?.applicationName ?? "App"
                 let title = window.title?.isEmpty == false ? window.title! : "Untitled"
                 print("\(app) — \(title)")
+            }
+            return 0
+        } catch {
+            print(error.localizedDescription)
+            return 1
+        }
+    }
+
+    /// Numbers displays in the order --display counts them.
+    private func listDisplays() async -> Int32 {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if content.displays.isEmpty {
+                print("No displays were found.")
+                return 1
+            }
+            for (index, display) in content.displays.enumerated() {
+                let screen = NSScreen.screens.first {
+                    let number = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                    return number?.uint32Value == display.displayID
+                }
+                let name = screen?.localizedName ?? "Display"
+                let main = CGDisplayIsMain(display.displayID) != 0 ? "  (main)" : ""
+                print("\(index + 1)  \(name) — \(display.width)×\(display.height)\(main)")
             }
             return 0
         } catch {
